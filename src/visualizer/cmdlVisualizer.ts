@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { Branch, Track } from "../model/history.js";
+import type { Branch, Track } from "../core/model/history.js";
 
 export function displayViaTxt(
     track: Track,

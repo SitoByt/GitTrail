@@ -1,19 +1,9 @@
-import {
-    createGitInfo,
-    fetchRemoteGitHistory,
-    getLocalGitHistory,
-    type GitConfig
-} from "./fetch.js";
+import { createGitInfo, fetchRemoteGitHistory, getLocalGitHistory, type GitConfig } from "./fetch.js";
 import { constructTrack } from "./layout.js";
-import type { Track } from "../model/history.js";
-import {
-    createTrackConfig,
-    generateDefaultTrackConfig,
-    loadTrackConfig,
-    writeTrackConfig
-} from "../config/config_manager.js";
+import type { Track } from "./model/history.js";
+import { createTrackConfig, generateDefaultTrackConfig, loadTrackConfig, writeTrackConfig } from "../config/config_manager.js";
 import type { TrackConfig } from "../config/config_model.js";
-import { displayViaTxt } from "../visualizer/visualizer.js";
+import { displayViaTxt } from "../visualizer/cmdlVisualizer.js";
 
 let gitInfo: GitConfig | undefined;
 let track: Track | undefined;

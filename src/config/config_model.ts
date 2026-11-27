@@ -1,4 +1,4 @@
-import type { Track } from "../model/history.js";
+import type { Track } from "../core/model/history.js";
 
 export type LineColorType = "branch_indexed";
 export type NodeColorType = "commit_typed" | "branch_based";

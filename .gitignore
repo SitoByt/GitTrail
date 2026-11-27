@@ -1,6 +1,5 @@
 # --- Git Trail --- (project specific)
-outputs/*
-!outputs/.gitkeep
+output/*
 
 configs/*
 configs/local.json

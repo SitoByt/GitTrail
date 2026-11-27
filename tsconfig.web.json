@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "rootDir": "src/web/scripts",
+    "outDir": "src/web/dist/scripts",
+    "strict": false,
+    "strictNullChecks": false,
+    "noImplicitAny": false,
+    "skipLibCheck": true
+  },
+  "files": [
+    "src/web/scripts/app.ts",
+    "src/web/scripts/components/Canvas.ts",
+    "src/web/scripts/components/Topbar.ts",
+    "src/web/scripts/components/Toolbar.ts",
+    "src/web/scripts/layout/LayoutEngine.ts",
+    "src/web/scripts/graph/GraphActions.ts"
+  ]
+}

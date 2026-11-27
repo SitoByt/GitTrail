@@ -3,12 +3,7 @@
  */
 
 import type { Commit } from "./fetch.js";
-import {
-    createConnections,
-    type Branch,
-    type CommitNode,
-    type Track
-} from "../model/history.js";
+import { createConnections, type Branch, type CommitNode, type Track } from "./model/history.js";
 
 
 /**

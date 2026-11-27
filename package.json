@@ -4,6 +4,10 @@
   "type": "module",
   "description": "",
   "license": "MIT",
+  "scripts": {
+    "web": "npm run web:build && node src/web/serve.js",
+    "web:build": "tsc -p tsconfig.web.json"
+  },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2"

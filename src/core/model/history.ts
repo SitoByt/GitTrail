@@ -12,7 +12,6 @@ export interface Connection{
 }
 
 // Commit Node - holds all important data of the commit
-
 export interface CommitNode{
     // Data
     hash: string;

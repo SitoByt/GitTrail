@@ -1,14 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { GitConfig } from "./config_model.js";
-import {
-    getDefaultLayoutConfig,
-    getDefaultStyleConfig,
-    type LayoutConfig,
-    type StyleConfig,
-    type TrackConfig
-} from "./config_model.js";
-import type { Track } from "../model/history.js";
+import { getDefaultLayoutConfig, getDefaultStyleConfig, type LayoutConfig, type StyleConfig, type TrackConfig } from "./config_model.js";
+import type { Track } from "../core/model/history.js";
 
 export function createTrackConfig(
     gitInfo: GitConfig,

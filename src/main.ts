@@ -1,11 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
-import {
-    createTrack,
-    displayTrackInTxt,
-    initLocal,
-    initRemote
-} from "./core/pipeline.js";
+import { createTrack, displayTrackInTxt, initLocal, initRemote } from "./core/pipeline.js";
 
 const readline = createInterface({ input, output });
 try {

@@ -1,4 +1,14 @@
+/**
+ * Interactive GitTrail graph canvas View.
+ *
+ * Delegates all graph, cluster, branch, and lane state mutations to `GraphActions` / `LaneManager`
+ * via clean function calls, while managing DOM rendering, pointer/drag gestures, viewport pan/zoom,
+ * preview indicators (in-between lane preview & Unique Step before/after column indicator),
+ * editor popovers, undo/redo snapshots, and the viewport ruler `Sidebars`.
+ */
+
 import {
+  getEffectiveCommitSpacing,
   resolveLayoutPositions,
   type LayoutMode,
   type LayoutNode,
@@ -13,7 +23,7 @@ import {
 } from "../graph/CoreAdapter.js";
 import {
   collectRenderEdges,
-  compactCommitSteps,
+  compactEmptySteps,
   connectNodes,
   createBranch,
   createDefaultPlaygroundState,
@@ -41,6 +51,7 @@ import {
   type LaneState,
   type MoveMode,
 } from "../graph/GraphActions.js";
+import { createSidebars, type SidebarVisibility } from "./Sidebars.js";
 
 export interface CanvasOptions {
   onToolChange?: (tool: string) => void;
@@ -167,6 +178,7 @@ export function createCanvas(
   const statusText = root.querySelector<HTMLElement>("#canvas-status-text")!;
   const hotbar = root.querySelector<HTMLElement>(".canvas-hotbar")!;
   const clusterToggleBtn = root.querySelector<HTMLButtonElement>("#cluster-mode-toggle")!;
+  const sidebars = createSidebars(root);
 
   const laneSpacing = 128;
   const laneTop = 50000;
@@ -189,13 +201,33 @@ export function createCanvas(
   let clipboard: ClipboardData | null = null;
   let lastPointerCanvasPoint: LayoutPosition | null = null;
   let lanePreviewEl: HTMLElement | null = null;
+  let stepPreviewEl: HTMLElement | null = null;
   let draggingHotbarTool: "node" | "branch" | null = null;
 
   const undoStack: string[] = [];
   const redoStack: string[] = [];
 
+  function activeStepSpacing(): number {
+    return getEffectiveCommitSpacing(layoutMode, commitSpacing);
+  }
+
+  function refreshSidebars(overrides?: Map<string, LayoutPosition>): void {
+    sidebars.update({
+      state,
+      orientation,
+      pan,
+      scale,
+      laneCoord,
+      getNodeCanvasPosition: (hash: string) => {
+        const node = state.nodesByHash[hash];
+        return node ? nodePosition(node, overrides) : undefined;
+      },
+    });
+  }
+
   function applyTransform(): void {
     grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
+    refreshSidebars();
   }
 
   function updateStatusText(message?: string): void {
@@ -209,11 +241,11 @@ export function createCanvas(
     if (orientation === "top-down") {
       pan = {
         x: width / 2 - laneTop * scale,
-        y: 12,
+        y: 36,
       };
     } else {
       pan = {
-        x: 0,
+        x: 36,
         y: height / 2 - laneTop * scale,
       };
     }
@@ -265,12 +297,17 @@ export function createCanvas(
   }
 
   function commitAtPoint(x: number, y: number): number {
+    const stepSpacing = activeStepSpacing();
     const raw = orientation === "top-down"
-      ? (y - commitLeft) / commitSpacing
-      : (x - commitLeft) / commitSpacing;
+      ? (y - commitLeft) / stepSpacing
+      : (x - commitLeft) / stepSpacing;
     return Math.max(0, Math.round(raw));
   }
 
+  /**
+   * Computes the exact insertion index in `state.nodeHashes` corresponding to a
+   * visual point in "Unique Step" mode (comparing against each node's coordinate).
+   */
   function sequenceIndexAtPoint(point: LayoutPosition, excludeIds?: ReadonlySet<string>): number {
     const targetCoord = orientation === "top-down" ? point.y : point.x;
     let index = 0;
@@ -291,10 +328,8 @@ export function createCanvas(
 
   /**
    * Resolves lane placement target:
-   * - Valid placeable lanes are ONLY occupied lanes + the 2 immediate outer guide lanes
-   *   (minOccupied - 1 and maxOccupied + 1). Anything further outward is out-of-bounds.
-   * - Insert-between is EXCLUSIVE to branch operations (allowInsertBetween = true) AND
-   *   only allowed between two OCCUPIED lanes (never involving the empty outer guide lanes).
+   * - Valid placeable lanes are ONLY occupied lanes + the 2 immediate outer guide lanes.
+   * - Insert-between is EXCLUSIVE to branch operations AND only between two occupied lanes.
    */
   function analyzeLaneTarget(
     point: LayoutPosition,
@@ -378,6 +413,104 @@ export function createCanvas(
     }
   }
 
+  /**
+   * Displays a visual step-slot guide line in "Unique Step" mode showing whether
+   * a placed or dragged node will land BEFORE or AFTER an existing step/column.
+   */
+  function showStepPreview(point: LayoutPosition, excludeIds?: ReadonlySet<string>): void {
+    if (layoutMode !== "unique") {
+      hideStepPreview();
+      return;
+    }
+
+    const laneTarget = analyzeLaneTarget(point, true);
+    if (laneTarget.kind === "out-of-bounds") {
+      hideStepPreview();
+      return;
+    }
+
+    // Hide insertion indicator when hovering directly on top of an existing node (click selects).
+    if (!excludeIds) {
+      for (const hash of state.nodeHashes) {
+        const n = state.nodesByHash[hash];
+        if (!n) continue;
+        const pos = nodePosition(n);
+        if (Math.hypot(pos.x - point.x, pos.y - point.y) <= 24) {
+          hideStepPreview();
+          return;
+        }
+      }
+    }
+
+    const activeHashes = excludeIds
+      ? state.nodeHashes.filter((h) => !excludeIds.has(h))
+      : state.nodeHashes;
+
+    const seqIdx = sequenceIndexAtPoint(point, excludeIds);
+    const stepSpacing = activeStepSpacing();
+
+    let previewAxisCoord: number;
+    let badgeLabel: string;
+
+    if (activeHashes.length === 0) {
+      previewAxisCoord = commitLeft;
+      badgeLabel = "Step 1";
+    } else if (seqIdx === 0) {
+      const firstPos = nodePosition(state.nodesByHash[activeHashes[0]!]!);
+      const firstCoord = orientation === "top-down" ? firstPos.y : firstPos.x;
+      previewAxisCoord = firstCoord - stepSpacing * 0.5;
+      badgeLabel = "Before #1";
+    } else if (seqIdx >= activeHashes.length) {
+      const lastPos = nodePosition(state.nodesByHash[activeHashes[activeHashes.length - 1]!]!);
+      const lastCoord = orientation === "top-down" ? lastPos.y : lastPos.x;
+      previewAxisCoord = lastCoord + stepSpacing * 0.5;
+      badgeLabel = `After #${activeHashes.length}`;
+    } else {
+      const prevPos = nodePosition(state.nodesByHash[activeHashes[seqIdx - 1]!]!);
+      const nextPos = nodePosition(state.nodesByHash[activeHashes[seqIdx]!]!);
+      const prevCoord = orientation === "top-down" ? prevPos.y : prevPos.x;
+      const nextCoord = orientation === "top-down" ? nextPos.y : nextPos.x;
+      previewAxisCoord = (prevCoord + nextCoord) * 0.5;
+      badgeLabel = `#${seqIdx} ▸ #${seqIdx + 1}`;
+    }
+
+    const display = getDisplayLanes(state);
+    const coordA = laneCoord(display.minOccupied - 1);
+    const coordB = laneCoord(display.maxOccupied + 1);
+    const spanMin = Math.min(coordA, coordB) - 32;
+    const spanMax = Math.max(coordA, coordB) + 32;
+
+    if (!stepPreviewEl) {
+      stepPreviewEl = document.createElement("div");
+      stepPreviewEl.innerHTML = `<span></span>`;
+      grid.appendChild(stepPreviewEl);
+    }
+
+    if (orientation === "top-down") {
+      stepPreviewEl.className = "step-preview step-preview--horizontal";
+      stepPreviewEl.style.top = `${previewAxisCoord}px`;
+      stepPreviewEl.style.left = `${spanMin}px`;
+      stepPreviewEl.style.width = `${spanMax - spanMin}px`;
+      stepPreviewEl.style.removeProperty("height");
+    } else {
+      stepPreviewEl.className = "step-preview";
+      stepPreviewEl.style.left = `${previewAxisCoord}px`;
+      stepPreviewEl.style.top = `${spanMin}px`;
+      stepPreviewEl.style.height = `${spanMax - spanMin}px`;
+      stepPreviewEl.style.removeProperty("width");
+    }
+
+    const badge = stepPreviewEl.querySelector("span");
+    if (badge) badge.textContent = badgeLabel;
+  }
+
+  function hideStepPreview(): void {
+    if (stepPreviewEl) {
+      stepPreviewEl.remove();
+      stepPreviewEl = null;
+    }
+  }
+
   function nodePosition(
     node: CommitNode,
     overrides?: Map<string, LayoutPosition>,
@@ -388,25 +521,27 @@ export function createCanvas(
     if (computed) return computed;
     const commitIdx = node.commitIndex ?? 0;
     const laneIdx = node.laneIndex ?? 0;
+    const stepSpacing = activeStepSpacing();
     return orientation === "top-down"
-      ? { x: laneCoord(laneIdx), y: commitLeft + commitIdx * commitSpacing }
-      : { x: commitLeft + commitIdx * commitSpacing, y: laneCoord(laneIdx) };
+      ? { x: laneCoord(laneIdx), y: commitLeft + commitIdx * stepSpacing }
+      : { x: commitLeft + commitIdx * stepSpacing, y: laneCoord(laneIdx) };
   }
 
   function previewNodePosition(
     node: CommitNode,
     targetLane: number,
-    targetCommit: number,
+    targetStep: number,
   ): LayoutPosition {
     const stagger = layoutMode === "staggered" ? targetLane * 31 : 0;
+    const stepSpacing = activeStepSpacing();
     if (orientation === "top-down") {
       return {
         x: laneCoord(targetLane),
-        y: commitLeft + targetCommit * commitSpacing + stagger,
+        y: commitLeft + targetStep * stepSpacing + stagger,
       };
     }
     return {
-      x: commitLeft + targetCommit * commitSpacing + stagger,
+      x: commitLeft + targetStep * stepSpacing + stagger,
       y: laneCoord(targetLane),
     };
   }
@@ -445,6 +580,7 @@ export function createCanvas(
     grid.dataset.tool = nextTool;
     if (nextTool !== "connect") connectSourceId = null;
     if (nextTool !== "branch") hideLanePreview();
+    if (nextTool !== "branch" && nextTool !== "node") hideStepPreview();
 
     hotbar.querySelectorAll<HTMLButtonElement>("button[data-tool]").forEach((button) => {
       button.classList.toggle("active", button.dataset.tool === nextTool);
@@ -599,6 +735,7 @@ export function createCanvas(
     renderBranchLabels();
     redrawEdges();
     updateSelectionClasses();
+    refreshSidebars();
   }
 
   function updateNodeElement(element: HTMLElement, node: CommitNode): void {
@@ -715,6 +852,14 @@ export function createCanvas(
     grid.appendChild(fragment);
   }
 
+  function getVisualStepIndex(node: CommitNode): number {
+    if (layoutMode === "unique") {
+      const seq = state.nodeHashes.indexOf(node.hash);
+      return seq >= 0 ? seq : (node.commitIndex ?? 0);
+    }
+    return node.commitIndex ?? 0;
+  }
+
   function makeBranchLabelInteractive(label: HTMLElement, branchId: string): void {
     label.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
@@ -736,10 +881,12 @@ export function createCanvas(
       const movedNodes = Object.values(state.nodesByHash).filter(
         (n) => n.branch && clusterIds.includes(n.branch),
       );
-      const startCommits = new Map(movedNodes.map((n) => [n.hash, n.commitIndex ?? 0]));
+      const movedIdSet = new Set(movedNodes.map((n) => n.hash));
+      const startSteps = new Map(movedNodes.map((n) => [n.hash, getVisualStepIndex(n)]));
       const startLanes = new Map(movedNodes.map((n) => [n.hash, n.laneIndex ?? 0]));
       const startPoint = toCanvasPoint(event);
       const startPointerLane = analyzeLaneTarget(startPoint, false).laneIndex;
+      const stepSpacing = activeStepSpacing();
 
       label.setPointerCapture(event.pointerId);
 
@@ -753,17 +900,18 @@ export function createCanvas(
         const point = toCanvasPoint(moveEvent);
         const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
         showLanePreview(dropTarget);
+        showStepPreview(point, movedIdSet);
 
         const laneOffset = dropTarget.laneIndex - startPointerLane;
-        const commitOffset = orientation === "top-down"
-          ? Math.round((moveEvent.clientY - startY) / scale / commitSpacing)
-          : Math.round((moveEvent.clientX - startX) / scale / commitSpacing);
+        const stepOffset = orientation === "top-down"
+          ? Math.round((moveEvent.clientY - startY) / scale / stepSpacing)
+          : Math.round((moveEvent.clientX - startX) / scale / stepSpacing);
 
         const overrides = new Map<string, LayoutPosition>();
         for (const node of movedNodes) {
           const nextLane = (startLanes.get(node.hash) ?? 0) + laneOffset;
-          const nextCommit = Math.max(0, (startCommits.get(node.hash) ?? 0) + commitOffset);
-          const pos = previewNodePosition(node, nextLane, nextCommit);
+          const nextStep = Math.max(0, (startSteps.get(node.hash) ?? 0) + stepOffset);
+          const pos = previewNodePosition(node, nextLane, nextStep);
           overrides.set(node.hash, pos);
           const el = grid.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node.hash)}"]`);
           if (el) {
@@ -772,6 +920,7 @@ export function createCanvas(
           }
         }
         redrawEdges(overrides);
+        refreshSidebars(overrides);
       };
 
       const up = (upEvent: PointerEvent): void => {
@@ -779,6 +928,7 @@ export function createCanvas(
         label.removeEventListener("pointerup", up);
         label.classList.remove("dragging");
         hideLanePreview();
+        hideStepPreview();
 
         if (!dragging) {
           const nowSelected = toggleBranchSelection(branchId, false);
@@ -793,13 +943,13 @@ export function createCanvas(
         const point = toCanvasPoint(upEvent);
         const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
         const laneOffset = dropTarget.laneIndex - startPointerLane;
-        const commitOffset = orientation === "top-down"
-          ? Math.round((upEvent.clientY - startY) / scale / commitSpacing)
-          : Math.round((upEvent.clientX - startX) / scale / commitSpacing);
+        const stepOffset = orientation === "top-down"
+          ? Math.round((upEvent.clientY - startY) / scale / stepSpacing)
+          : Math.round((upEvent.clientX - startX) / scale / stepSpacing);
 
         if (
           dropTarget.kind === "out-of-bounds" ||
-          (laneOffset === 0 && commitOffset === 0 && !dropTarget.insertBetween)
+          (laneOffset === 0 && stepOffset === 0 && !dropTarget.insertBetween)
         ) {
           syncRender();
           return;
@@ -811,7 +961,7 @@ export function createCanvas(
             state,
             branchId,
             dropTarget.insertBetween ? dropTarget.laneIndex : startBranchLane + laneOffset,
-            layoutMode === "unique" ? 0 : commitOffset,
+            layoutMode === "unique" ? 0 : stepOffset,
             { ...(dropTarget.insertBetween ? { insertBetween: dropTarget.insertBetween } : {}) },
           );
         } else {
@@ -819,15 +969,14 @@ export function createCanvas(
             state,
             movedNodes.map((n) => n.hash),
             laneOffset,
-            layoutMode === "unique" ? 0 : commitOffset,
+            layoutMode === "unique" ? 0 : stepOffset,
             { mode: "free" },
           );
         }
 
-        if (layoutMode === "unique" && commitOffset !== 0) {
-          const movedIds = new Set(movedNodes.map((n) => n.hash));
-          const seqIdx = sequenceIndexAtPoint(point, movedIds);
-          moveNodesToSequenceIndex(state, movedIds, seqIdx);
+        if (layoutMode === "unique" && stepOffset !== 0) {
+          const seqIdx = sequenceIndexAtPoint(point, movedIdSet);
+          moveNodesToSequenceIndex(state, movedIdSet, seqIdx);
         }
         syncRender();
       };
@@ -886,9 +1035,10 @@ export function createCanvas(
       if (!last) continue;
 
       const pos = nodePosition(last, positionOverrides);
+      const tailLen = layoutMode === "unique" ? 120 : 180;
       const d = orientation === "top-down"
-        ? `M ${pos.x} ${pos.y} C ${pos.x} ${pos.y + 28}, ${pos.x} ${pos.y + 72}, ${pos.x} ${pos.y + 180}`
-        : `M ${pos.x} ${pos.y} C ${pos.x + 28} ${pos.y}, ${pos.x + 72} ${pos.y}, ${pos.x + 180} ${pos.y}`;
+        ? `M ${pos.x} ${pos.y} C ${pos.x} ${pos.y + 24}, ${pos.x} ${pos.y + 56}, ${pos.x} ${pos.y + tailLen}`
+        : `M ${pos.x} ${pos.y} C ${pos.x + 24} ${pos.y}, ${pos.x + 56} ${pos.y}, ${pos.x + tailLen} ${pos.y}`;
 
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
       path.classList.add("canvas-edge");
@@ -984,9 +1134,11 @@ export function createCanvas(
       const startPointerLane = analyzeLaneTarget(anchorPoint, false).laneIndex;
 
       const previewGroup = getDraggedNodeGroup(id);
-      const startCommits = new Map(previewGroup.map((n) => [n.hash, n.commitIndex ?? 0]));
+      const previewIdSet = new Set(previewGroup.map((n) => n.hash));
+      const startSteps = new Map(previewGroup.map((n) => [n.hash, getVisualStepIndex(n)]));
       const startLanes = new Map(previewGroup.map((n) => [n.hash, n.laneIndex ?? 0]));
       const draggedIds = selected.has(id) ? Array.from(selected) : [id];
+      const stepSpacing = activeStepSpacing();
       let hasDragged = false;
 
       element.setPointerCapture(event.pointerId);
@@ -1001,17 +1153,18 @@ export function createCanvas(
         const point = toCanvasPoint(moveEvent);
         const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
         showLanePreview(dropTarget);
+        showStepPreview(point, previewIdSet);
 
         const laneOffset = dropTarget.laneIndex - startPointerLane;
-        const commitOffset = orientation === "top-down"
-          ? Math.round((moveEvent.clientY - startY) / scale / commitSpacing)
-          : Math.round((moveEvent.clientX - startX) / scale / commitSpacing);
+        const stepOffset = orientation === "top-down"
+          ? Math.round((moveEvent.clientY - startY) / scale / stepSpacing)
+          : Math.round((moveEvent.clientX - startX) / scale / stepSpacing);
 
         const overrides = new Map<string, LayoutPosition>();
         for (const node of previewGroup) {
           const nextLane = (startLanes.get(node.hash) ?? 0) + laneOffset;
-          const nextCommit = Math.max(0, (startCommits.get(node.hash) ?? 0) + commitOffset);
-          const pos = previewNodePosition(node, nextLane, nextCommit);
+          const nextStep = Math.max(0, (startSteps.get(node.hash) ?? 0) + stepOffset);
+          const pos = previewNodePosition(node, nextLane, nextStep);
           overrides.set(node.hash, pos);
           const el = grid.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node.hash)}"]`);
           if (el) {
@@ -1020,6 +1173,7 @@ export function createCanvas(
           }
         }
         redrawEdges(overrides);
+        refreshSidebars(overrides);
       };
 
       const up = (upEvent: PointerEvent): void => {
@@ -1027,6 +1181,7 @@ export function createCanvas(
         element.removeEventListener("pointerup", up);
         element.classList.remove("dragging");
         hideLanePreview();
+        hideStepPreview();
 
         if (!hasDragged) {
           if (isAdditive && wasSelected) {
@@ -1048,13 +1203,13 @@ export function createCanvas(
         const point = toCanvasPoint(upEvent);
         const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
         const laneOffset = dropTarget.laneIndex - startPointerLane;
-        const commitOffset = orientation === "top-down"
-          ? Math.round((upEvent.clientY - startY) / scale / commitSpacing)
-          : Math.round((upEvent.clientX - startX) / scale / commitSpacing);
+        const stepOffset = orientation === "top-down"
+          ? Math.round((upEvent.clientY - startY) / scale / stepSpacing)
+          : Math.round((upEvent.clientX - startX) / scale / stepSpacing);
 
         if (
           dropTarget.kind === "out-of-bounds" ||
-          (laneOffset === 0 && commitOffset === 0 && !dropTarget.insertBetween)
+          (laneOffset === 0 && stepOffset === 0 && !dropTarget.insertBetween)
         ) {
           syncRender();
           return;
@@ -1065,17 +1220,16 @@ export function createCanvas(
           state,
           draggedIds,
           laneOffset,
-          layoutMode === "unique" ? 0 : commitOffset,
+          layoutMode === "unique" ? 0 : stepOffset,
           {
             mode: moveMode,
             ...(dropTarget.insertBetween ? { insertBetween: dropTarget.insertBetween } : {}),
           },
         );
 
-        if (layoutMode === "unique" && commitOffset !== 0) {
-          const movedSet = new Set(previewGroup.map((n) => n.hash));
-          const seqIdx = sequenceIndexAtPoint(point, movedSet);
-          moveNodesToSequenceIndex(state, movedSet, seqIdx);
+        if (layoutMode === "unique" && stepOffset !== 0) {
+          const seqIdx = sequenceIndexAtPoint(point, previewIdSet);
+          moveNodesToSequenceIndex(state, previewIdSet, seqIdx);
         }
 
         syncRender();
@@ -1119,7 +1273,7 @@ export function createCanvas(
         ...(laneTarget.insertBetween ? { insertBetween: laneTarget.insertBetween } : {}),
         ...(singleSelectedId ? { fromNodeId: singleSelectedId } : {}),
         initialNode: {
-          commitIndex,
+          ...(layoutMode !== "unique" ? { commitIndex } : {}),
           laneIndex,
           mode: moveMode,
           ...(insertAtSequenceIndex !== undefined ? { insertAtSequenceIndex } : {}),
@@ -1131,7 +1285,7 @@ export function createCanvas(
 
     insertNode(state, {
       laneIndex,
-      commitIndex,
+      ...(layoutMode !== "unique" ? { commitIndex } : {}),
       mode: moveMode,
       ...(insertAtSequenceIndex !== undefined ? { insertAtSequenceIndex } : {}),
     });
@@ -1341,7 +1495,7 @@ export function createCanvas(
         } else if (activeSource === "local") {
           const repoPath = localInput.value.trim();
           if (!repoPath) {
-            throw new Error("Please enter a local repository path.");
+            throw new Error("Please choose a local repository folder first.");
           }
           const loaded = await loadLocalRepositoryHistory(repoPath);
           nextState = loaded.state;
@@ -1356,9 +1510,6 @@ export function createCanvas(
 
         saveAction();
         state = nextState;
-        if (layoutMode === "unique") {
-          compactCommitSteps(state);
-        }
         selected.clear();
         lastSelectedId = null;
         dialog.remove();
@@ -1518,6 +1669,7 @@ export function createCanvas(
     button.addEventListener("dragend", () => {
       draggingHotbarTool = null;
       hideLanePreview();
+      hideStepPreview();
     });
   });
 
@@ -1529,35 +1681,46 @@ export function createCanvas(
   root.querySelector<HTMLButtonElement>("#canvas-redo")!.addEventListener("click", () => redo());
 
   grid.addEventListener("pointermove", (event) => {
-    if (activeTool === "branch") {
-      const target = analyzeLaneTarget(toCanvasPoint(event), true);
-      showLanePreview(target);
+    if (activeTool === "branch" || activeTool === "node") {
+      const pt = toCanvasPoint(event);
+      if (activeTool === "branch") {
+        showLanePreview(analyzeLaneTarget(pt, true));
+      }
+      showStepPreview(pt);
     }
   });
 
   grid.addEventListener("pointerleave", () => {
-    if (activeTool === "branch") {
+    if (activeTool === "branch" || activeTool === "node") {
       hideLanePreview();
+      hideStepPreview();
     }
   });
 
   grid.addEventListener("dragover", (event) => {
     event.preventDefault();
+    const pt = toCanvasPoint(event);
     if (draggingHotbarTool === "branch") {
-      const target = analyzeLaneTarget(toCanvasPoint(event), true);
-      showLanePreview(target);
+      showLanePreview(analyzeLaneTarget(pt, true));
     } else {
       hideLanePreview();
+    }
+    if (draggingHotbarTool === "branch" || draggingHotbarTool === "node") {
+      showStepPreview(pt);
     }
   });
 
   grid.addEventListener("dragleave", (event) => {
-    if (event.target === grid) hideLanePreview();
+    if (event.target === grid) {
+      hideLanePreview();
+      hideStepPreview();
+    }
   });
 
   grid.addEventListener("drop", (event) => {
     event.preventDefault();
     hideLanePreview();
+    hideStepPreview();
     draggingHotbarTool = null;
     const tool = event.dataTransfer?.getData("text/tool");
     if (tool !== "node" && tool !== "branch") return;
@@ -1582,6 +1745,7 @@ export function createCanvas(
         moved ||= Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 5;
         if (!moved) return;
         hideLanePreview();
+        hideStepPreview();
         pan.x = startPanState.x + moveEvent.clientX - startX;
         pan.y = startPanState.y + moveEvent.clientY - startY;
         applyTransform();
@@ -1590,6 +1754,7 @@ export function createCanvas(
         grid.removeEventListener("pointermove", move);
         grid.removeEventListener("pointerup", up);
         hideLanePreview();
+        hideStepPreview();
         if (moved) return;
         placeAtCanvasPoint(toolToPlace, toCanvasPoint(upEvent));
       };
@@ -1868,14 +2033,26 @@ export function createCanvas(
     syncRender();
   });
 
+  window.addEventListener("gittrail:guides", (event) => {
+    const customEvent = event as CustomEvent<Partial<SidebarVisibility>>;
+    if (customEvent.detail) {
+      sidebars.setVisibility(customEvent.detail);
+    }
+  });
+
+  window.addEventListener("gittrail:compact-rows", () => {
+    saveAction();
+    compactEmptySteps(state);
+    syncRender();
+  });
+
   window.addEventListener("gittrail:layout", (event) => {
     const customEvent = event as CustomEvent<{ layout?: LayoutMode }>;
     const requested = customEvent.detail?.layout ?? "unique";
     if (requested === layoutMode) return;
     layoutMode = requested;
-    if (layoutMode === "unique") {
-      saveAction();
-      compactCommitSteps(state);
+    if (layoutMode !== "unique") {
+      hideStepPreview();
     }
     syncRender();
   });
@@ -1887,8 +2064,13 @@ export function createCanvas(
     if (nextOrientation === orientation) return;
     orientation = nextOrientation;
     hideLanePreview();
+    hideStepPreview();
     syncRender();
     centerViewport(false);
+  });
+
+  window.addEventListener("resize", () => {
+    refreshSidebars();
   });
 
   window.addEventListener("gittrail:export", () => {
@@ -1934,6 +2116,7 @@ export function createCanvas(
       document.querySelectorAll(".context-menu, .editor-popover, .layout-menu").forEach((el) => el.remove());
       connectSourceId = null;
       hideLanePreview();
+      hideStepPreview();
       updateStatusText();
       return;
     }

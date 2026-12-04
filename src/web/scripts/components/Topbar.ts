@@ -1,4 +1,16 @@
+/**
+ * Application topbar & settings menu controller.
+ *
+ * Manages theme switching, history import/export triggers, and the hierarchical
+ * settings menu containing four mutually exclusive submenus:
+ * - **Design**: Orientation (`Left-Right` / `Top-Down`) and `Branch Layer Sizing`.
+ * - **Spacing**: `Columns`, `Stagger Commits`, and `Unique Step`.
+ * - **Guides**: Viewport ruler toggles (`Lane Numbers`, `Dates`, and `Helping Lines`).
+ * - **Utils**: Graph cleanup actions (`Delete Empty Rows`).
+ */
+
 import type { LayoutMode, LayoutOrientation } from "../layout/LayoutEngine.js";
+import type { SidebarVisibility } from "./Sidebars.js";
 
 export interface TopbarController {
   setOrientation: (orientation: LayoutOrientation) => void;
@@ -14,6 +26,11 @@ export function createTopbar(container: HTMLElement | null): TopbarController {
   let currentLayout: LayoutMode = "unique";
   let autoConnectBranch = true;
   let depthScaling = false;
+  let guides: SidebarVisibility = {
+    showNumbers: true,
+    showDates: true,
+    showHelpLines: true,
+  };
 
   container.innerHTML = `
     <div class="brand">
@@ -70,10 +87,11 @@ export function createTopbar(container: HTMLElement | null): TopbarController {
         <span>Auto-Connect Branch</span>
         <input id="auto-connect-toggle" type="checkbox" ${autoConnectBranch ? "checked" : ""}>
       </label>
-      <button type="button" class="submenu-heading design-heading" aria-expanded="false">
+
+      <button type="button" class="submenu-heading" data-submenu="design" aria-expanded="false">
         Design <span aria-hidden="true">‹</span>
       </button>
-      <div class="layout-submenu design-submenu">
+      <div class="layout-submenu design-submenu" data-submenu-panel="design">
         <label class="orientation-toggle">
           <span id="orientation-label">${currentOrientation === "top-down" ? "Top-Down" : "Left-Right"}</span>
           <input id="orientation-toggle" type="checkbox" ${currentOrientation === "top-down" ? "checked" : ""}>
@@ -83,13 +101,40 @@ export function createTopbar(container: HTMLElement | null): TopbarController {
           <input id="depth-scaling-toggle" type="checkbox" ${depthScaling ? "checked" : ""}>
         </label>
       </div>
-      <button type="button" class="submenu-heading spacing-heading" aria-expanded="false">
+
+      <button type="button" class="submenu-heading" data-submenu="spacing" aria-expanded="false">
         Spacing <span aria-hidden="true">‹</span>
       </button>
-      <div class="layout-submenu spacing-submenu">
-        <button type="button" data-layout="standard">Standard Columns</button>
+      <div class="layout-submenu spacing-submenu" data-submenu-panel="spacing">
+        <button type="button" data-layout="standard">Columns</button>
         <button type="button" data-layout="staggered">Stagger Commits</button>
         <button type="button" data-layout="unique">Unique Step</button>
+      </div>
+
+      <button type="button" class="submenu-heading" data-submenu="guides" aria-expanded="false">
+        Guides <span aria-hidden="true">‹</span>
+      </button>
+      <div class="layout-submenu guides-submenu" data-submenu-panel="guides">
+        <label class="orientation-toggle">
+          <span>Lane Numbers</span>
+          <input id="guide-numbers-toggle" type="checkbox" ${guides.showNumbers ? "checked" : ""}>
+        </label>
+        <label class="orientation-toggle">
+          <span>Branch Dates</span>
+          <input id="guide-dates-toggle" type="checkbox" ${guides.showDates ? "checked" : ""}>
+        </label>
+        <div class="context-divider"></div>
+        <label class="orientation-toggle">
+          <span>Helping Lines</span>
+          <input id="guide-lines-toggle" type="checkbox" ${guides.showHelpLines ? "checked" : ""}>
+        </label>
+      </div>
+
+      <button type="button" class="submenu-heading" data-submenu="utils" aria-expanded="false">
+        Utils <span aria-hidden="true">‹</span>
+      </button>
+      <div class="layout-submenu utils-submenu" data-submenu-panel="utils">
+        <button type="button" data-action="compact-rows">Delete Empty Rows</button>
       </div>
     `;
 
@@ -97,6 +142,19 @@ export function createTopbar(container: HTMLElement | null): TopbarController {
     menu.style.right = "52px";
     menu.style.top = `${buttonRect.bottom + 8}px`;
     document.body.appendChild(menu);
+
+    // Wire mutually exclusive submenu toggles so floating flyouts never overlap.
+    const headings = menu.querySelectorAll<HTMLButtonElement>(".submenu-heading");
+    const panels = menu.querySelectorAll<HTMLElement>(".layout-submenu");
+    headings.forEach((heading) => {
+      heading.addEventListener("click", () => {
+        const key = heading.dataset.submenu;
+        const targetPanel = menu.querySelector<HTMLElement>(`[data-submenu-panel="${key}"]`);
+        const willOpen = !targetPanel?.classList.contains("open");
+        panels.forEach((panel) => panel.classList.toggle("open", panel === targetPanel && willOpen));
+        headings.forEach((h) => h.setAttribute("aria-expanded", String(h === heading && willOpen)));
+      });
+    });
 
     const autoConnectToggle = menu.querySelector<HTMLInputElement>("#auto-connect-toggle");
     autoConnectToggle?.addEventListener("change", () => {
@@ -126,27 +184,28 @@ export function createTopbar(container: HTMLElement | null): TopbarController {
       }));
     });
 
-    const designHeading = menu.querySelector<HTMLButtonElement>(".design-heading");
-    const designSubmenu = menu.querySelector<HTMLElement>(".design-submenu");
-    const spacingHeading = menu.querySelector<HTMLButtonElement>(".spacing-heading");
-    const spacingSubmenu = menu.querySelector<HTMLElement>(".spacing-submenu");
+    const emitGuides = (): void => {
+      window.dispatchEvent(new CustomEvent("gittrail:guides", {
+        detail: { ...guides },
+      }));
+    };
 
-    designHeading?.addEventListener("click", () => {
-      const open = designSubmenu?.classList.toggle("open") ?? false;
-      designHeading.setAttribute("aria-expanded", String(open));
-      if (open) {
-        spacingSubmenu?.classList.remove("open");
-        spacingHeading?.setAttribute("aria-expanded", "false");
-      }
+    const numbersToggle = menu.querySelector<HTMLInputElement>("#guide-numbers-toggle");
+    numbersToggle?.addEventListener("change", () => {
+      guides.showNumbers = numbersToggle.checked;
+      emitGuides();
     });
 
-    spacingHeading?.addEventListener("click", () => {
-      const open = spacingSubmenu?.classList.toggle("open") ?? false;
-      spacingHeading.setAttribute("aria-expanded", String(open));
-      if (open) {
-        designSubmenu?.classList.remove("open");
-        designHeading?.setAttribute("aria-expanded", "false");
-      }
+    const datesToggle = menu.querySelector<HTMLInputElement>("#guide-dates-toggle");
+    datesToggle?.addEventListener("change", () => {
+      guides.showDates = datesToggle.checked;
+      emitGuides();
+    });
+
+    const linesToggle = menu.querySelector<HTMLInputElement>("#guide-lines-toggle");
+    linesToggle?.addEventListener("change", () => {
+      guides.showHelpLines = linesToggle.checked;
+      emitGuides();
     });
 
     menu.querySelectorAll<HTMLButtonElement>("[data-layout]").forEach((button) => {
@@ -159,6 +218,12 @@ export function createTopbar(container: HTMLElement | null): TopbarController {
         }));
         menu.remove();
       });
+    });
+
+    const compactRowsBtn = menu.querySelector<HTMLButtonElement>('[data-action="compact-rows"]');
+    compactRowsBtn?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("gittrail:compact-rows"));
+      menu.remove();
     });
   });
 

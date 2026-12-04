@@ -113,7 +113,6 @@ export function parseCoreNode(
     connections: Array.isArray(coreNode.connections)
       ? coreNode.connections.map((c) => ({ ...c }))
       : [],
-    commitIndex: index,
     color,
     ...(coreNode.branch !== undefined ? { branch: coreNode.branch } : {}),
   };

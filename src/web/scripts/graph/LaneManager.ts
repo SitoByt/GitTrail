@@ -613,7 +613,7 @@ export function createLaneStateFromNodes(
       branch: branchId,
       parents,
       connections: [],
-      commitIndex: input.commitIndex ?? idx,
+      ...(input.commitIndex !== undefined ? { commitIndex: input.commitIndex } : {}),
       color: input.color ?? DEFAULT_NODE_COLOR,
       ...(input.manualLaneIndex !== undefined ? { manualLaneIndex: input.manualLaneIndex } : {}),
     };
@@ -716,7 +716,7 @@ export function createLaneStateFromTrack(
       branch: src.branch ?? branchOrder[0]!,
       parents: [...src.parents],
       connections: [],
-      commitIndex: src.commitIndex ?? idx,
+      ...(src.commitIndex !== undefined ? { commitIndex: src.commitIndex } : {}),
       color: src.color || DEFAULT_NODE_COLOR,
       ...(src.manualLaneIndex !== undefined ? { manualLaneIndex: src.manualLaneIndex } : {}),
     };
@@ -940,6 +940,38 @@ function buildClusterTree(state: LaneState): {
   return { rootCluster, clusterByBranch };
 }
 
+/**
+ * Checks whether two sibling clusters collide if placed in the same virtual lane slot.
+ *
+ * - If both clusters span multiple physical lanes (`width > 1`), compare their full
+ *   cluster spans (`a.overlaps(b)`) so internal sub-branch edges never interleave.
+ * - If at least one cluster is a single-lane leaf (`width === 1`), in `getPhysicalLanes()`
+ *   that leaf ALWAYS lands on the innermost sub-lane (`other.getPhysicalLanes()[0]`, both on
+ *   normal and `.reverse()`-mirrored sides). Checking against `other.getPhysicalLanes()[0]`
+ *   allows standalone nodes/branches placed on adjacent sub-lanes (`-8, -9, -10, ...`) of a
+ *   deep cluster to sit right next to it without falsely colliding across unrelated sub-lanes.
+ */
+function clustersCollideInSlot(a: LaneCluster, b: LaneCluster): boolean {
+  const widthA = a.getWidth();
+  const widthB = b.getWidth();
+  if (widthA === 1 && widthB === 1) {
+    return Math.max(a.interval.min, b.interval.min) <= Math.min(a.interval.max, b.interval.max);
+  }
+  if (widthA === 1) {
+    const innerLane = b.getPhysicalLanes()[0] ?? [];
+    return innerLane.some(
+      (item) => Math.max(a.interval.min, item.interval.min) <= Math.min(a.interval.max, item.interval.max),
+    );
+  }
+  if (widthB === 1) {
+    const innerLane = a.getPhysicalLanes()[0] ?? [];
+    return innerLane.some(
+      (item) => Math.max(b.interval.min, item.interval.min) <= Math.min(b.interval.max, item.interval.max),
+    );
+  }
+  return a.overlaps(b);
+}
+
 function cascadeInsertCluster(
   lanes: LaneCluster[][],
   parentCluster: LaneCluster,
@@ -964,9 +996,9 @@ function cascadeInsertCluster(
   }
 
   const currentLane = lanes[slotIndex]!;
-  const overlapping = currentLane.filter((existing) => existing.overlaps(cluster));
+  const overlapping = currentLane.filter((existing) => clustersCollideInSlot(existing, cluster));
   lanes[slotIndex] = currentLane
-    .filter((existing) => !existing.overlaps(cluster))
+    .filter((existing) => !clustersCollideInSlot(existing, cluster))
     .concat(cluster)
     .sort((a, b) => a.getMin() - b.getMin());
 
@@ -1078,7 +1110,7 @@ function resolveVirtualLanesRecursive(
     const kept: LaneCluster[] = [];
     const displaced: LaneCluster[] = [];
     for (const item of lane) {
-      if (kept.some((prev) => prev.overlaps(item))) {
+      if (kept.some((prev) => clustersCollideInSlot(prev, item))) {
         displaced.push(item);
       } else {
         kept.push(item);
@@ -1181,6 +1213,113 @@ function normalizeAndAnchorFirstNodeAtZero(state: LaneState): void {
   state.signedLaneBranches = nextSigned;
 }
 
+/**
+ * Enforces column temporal-variance rules on `node.commitIndex` (used by "Columns" mode)
+ * WITHOUT overwriting `state.nodeHashes` (the sequential list used by "Unique Step" mode):
+ * - Consecutive commits on the same branch strictly advance (`col(next) >= col(prev) + 1`).
+ * - Every cross-branch / lane-change connection (branch-off or merge) strictly advances
+ *   (`col(target) >= col(source) + 1`) so connected nodes on different lanes never share a column.
+ * - Independent parallel commits on different branches MAY share the same column.
+ */
+function enforceColumnConstraints(state: LaneState): void {
+  const predecessors = new Map<string, Set<string>>();
+  const successors = new Map<string, Set<string>>();
+  for (const hash of state.nodeHashes) {
+    predecessors.set(hash, new Set());
+    successors.set(hash, new Set());
+  }
+
+  const canReach = (start: string, goal: string): boolean => {
+    const queue = [start];
+    const visited = new Set<string>([start]);
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (curr === goal) return true;
+      for (const next of successors.get(curr) ?? []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+
+  const addDirectedEdge = (from: string, to: string): void => {
+    if (from === to || !state.nodesByHash[from] || !state.nodesByHash[to]) return;
+    if (successors.get(from)?.has(to)) return;
+    // Guard against cycles so column relaxation always terminates cleanly
+    if (canReach(to, from)) return;
+    predecessors.get(to)?.add(from);
+    successors.get(from)?.add(to);
+  };
+
+  // 1. Explicit parent & cross-lane connections (branch-offs and merges) take priority
+  for (const hash of state.nodeHashes) {
+    const node = state.nodesByHash[hash]!;
+    for (const pHash of node.parents) {
+      addDirectedEdge(pHash, hash);
+    }
+  }
+  for (const pair of state.edgePairs) {
+    const [src, dst] = pair.split("->");
+    if (src && dst) addDirectedEdge(src, dst);
+  }
+
+  // 2. Same-branch sequential commit order
+  const byBranch = new Map<string, string[]>();
+  for (const hash of state.nodeHashes) {
+    const bId = state.nodesByHash[hash]?.branch ?? state.rootBranchId;
+    const list = byBranch.get(bId) ?? [];
+    list.push(hash);
+    byBranch.set(bId, list);
+  }
+  for (const list of byBranch.values()) {
+    for (let i = 0; i < list.length - 1; i += 1) {
+      addDirectedEdge(list[i]!, list[i + 1]!);
+    }
+  }
+
+  // 3. Topological Kahn's order so col(target) >= col(source) + 1 holds even when
+  //    parallel branches were created in a different sequential order.
+  const inDegree = new Map<string, number>();
+  const ready: string[] = [];
+  for (const hash of state.nodeHashes) {
+    const deg = predecessors.get(hash)?.size ?? 0;
+    inDegree.set(hash, deg);
+    if (deg === 0) ready.push(hash);
+  }
+
+  const topoOrder: string[] = [];
+  while (ready.length > 0) {
+    const curr = ready.shift()!;
+    topoOrder.push(curr);
+    for (const next of successors.get(curr) ?? []) {
+      const nextDeg = (inDegree.get(next) ?? 1) - 1;
+      inDegree.set(next, nextDeg);
+      if (nextDeg === 0) ready.push(next);
+    }
+  }
+  if (topoOrder.length < state.nodeHashes.length) {
+    const seen = new Set(topoOrder);
+    for (const hash of state.nodeHashes) {
+      if (!seen.has(hash)) topoOrder.push(hash);
+    }
+  }
+
+  for (const hash of topoOrder) {
+    const node = state.nodesByHash[hash]!;
+    let minAllowed = node.commitIndex ?? 0;
+    for (const predHash of predecessors.get(hash) ?? []) {
+      const predCol = state.nodesByHash[predHash]?.commitIndex ?? 0;
+      if (predCol + 1 > minAllowed) {
+        minAllowed = predCol + 1;
+      }
+    }
+    node.commitIndex = Math.max(0, minAllowed);
+  }
+}
+
 export function recomputeLayout(state: LaneState, resetClusterSlots = false): void {
   state.branchOrder = state.branchOrder.filter((id) => Boolean(state.branches[id]));
   for (const id of Object.keys(state.branches)) {
@@ -1198,26 +1337,33 @@ export function recomputeLayout(state: LaneState, resetClusterSlots = false): vo
     state.branchOrder.push("main");
   }
 
-  const orderIndex = new Map(state.nodeHashes.map((h, i) => [h, i]));
-  const allHashes = Object.keys(state.nodesByHash);
-  allHashes.sort((a, b) => {
-    const na = state.nodesByHash[a]!;
-    const nb = state.nodesByHash[b]!;
-    const ca = na.commitIndex ?? Number.MAX_SAFE_INTEGER;
-    const cb = nb.commitIndex ?? Number.MAX_SAFE_INTEGER;
-    if (ca !== cb) return ca - cb;
-    if (na.timestamp !== nb.timestamp) return na.timestamp - nb.timestamp;
-    return (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0);
-  });
-  state.nodeHashes = allHashes;
+  // Preserve sequential nodeHashes order (adding any newly inserted hashes and pruning deleted ones).
+  const existingOrder = state.nodeHashes.filter((h) => Boolean(state.nodesByHash[h]));
+  const inExisting = new Set(existingOrder);
+  const missingHashes = Object.keys(state.nodesByHash).filter((h) => !inExisting.has(h));
+  if (missingHashes.length > 0) {
+    missingHashes.sort((a, b) => {
+      const na = state.nodesByHash[a]!;
+      const nb = state.nodesByHash[b]!;
+      const ca = na.commitIndex ?? Number.MAX_SAFE_INTEGER;
+      const cb = nb.commitIndex ?? Number.MAX_SAFE_INTEGER;
+      if (ca !== cb) return ca - cb;
+      return na.timestamp - nb.timestamp;
+    });
+    existingOrder.push(...missingHashes);
+  }
+  state.nodeHashes = existingOrder;
 
-  state.nodeHashes.forEach((hash, idx) => {
+  state.nodeHashes.forEach((hash) => {
     const node = state.nodesByHash[hash]!;
-    if (node.commitIndex === undefined) node.commitIndex = idx;
+    if (node.commitIndex === undefined) node.commitIndex = 0;
     if (!node.branch || !state.branches[node.branch]) {
       node.branch = state.branchOrder[0]!;
     }
   });
+
+  // Enforce branch/merge temporal column variance while keeping parallel branches able to share columns.
+  enforceColumnConstraints(state);
 
   for (const branch of Object.values(state.branches)) {
     branch.commits = [];
@@ -1301,12 +1447,27 @@ export function recomputeLayout(state: LaneState, resetClusterSlots = false): vo
   state.edgePairs = Array.from(validEdges);
 }
 
-export function compactCommitSteps(state: LaneState): void {
-  state.nodeHashes.forEach((hash, idx) => {
-    const node = state.nodesByHash[hash];
-    if (node) node.commitIndex = idx;
-  });
+/**
+ * NOTE / TODO (Future Node Spacing Management):
+ * We still need to design a richer way to manage commit/node spacing dynamically.
+ * For now, `compactEmptySteps` serves the "Utils -> Delete Empty Rows" action by removing
+ * all empty commit columns/rows while preserving relative column order and branch/merge
+ * lane-change temporal variance.
+ */
+export function compactEmptySteps(state: LaneState): void {
+  const usedCols = Array.from(
+    new Set(Object.values(state.nodesByHash).map((n) => n.commitIndex ?? 0)),
+  ).sort((a, b) => a - b);
+  const colMap = new Map(usedCols.map((col, idx) => [col, idx]));
+
+  for (const node of Object.values(state.nodesByHash)) {
+    node.commitIndex = colMap.get(node.commitIndex ?? 0) ?? 0;
+  }
   recomputeLayout(state);
+}
+
+export function compactCommitSteps(state: LaneState): void {
+  compactEmptySteps(state);
 }
 
 export function removeEmptyBranches(
@@ -1461,6 +1622,24 @@ function computeTimestampAtSequenceIndex(state: LaneState, seqIndex: number): nu
   return Math.floor(Date.now() / 1000);
 }
 
+/**
+ * Infers the natural parent cluster when a standalone node/branch is placed on `targetLane`:
+ * if `targetLane` already hosts sub-branches of an existing cluster (e.g. a sub-lane left of
+ * a multi-branch cluster), parenting under that same cluster lets the new branch sit directly
+ * on `targetLane` instead of being pushed out past the entire cluster width.
+ */
+function resolveNaturalParentForLane(state: LaneState, targetLane: number): string {
+  const occupants = state.signedLaneBranches[targetLane] ?? [];
+  for (const occId of occupants) {
+    if (occId === state.rootBranchId) return state.rootBranchId;
+    const occParent = state.branches[occId]?.parentBranchId;
+    if (occParent && state.branches[occParent]) {
+      return occParent;
+    }
+  }
+  return state.rootBranchId;
+}
+
 export function insertNode(state: LaneState, options: InsertNodeOptions = {}): GraphNode {
   const hash = options.hash ?? getNextNodeId(state);
   const display = getDisplayLanes(state);
@@ -1475,18 +1654,16 @@ export function insertNode(state: LaneState, options: InsertNodeOptions = {}): G
     if (timestamp === undefined) {
       timestamp = computeTimestampAtSequenceIndex(state, seqIdx);
     }
-    state.nodeHashes.forEach((existingHash, idx) => {
-      const existingNode = state.nodesByHash[existingHash];
-      if (!existingNode) return;
-      existingNode.commitIndex = idx >= seqIdx ? idx + 1 : idx;
-    });
-    commitIndex = seqIdx;
+    // Assign a column aligned with the immediate predecessor in sequence (rather than forcing
+    // every node onto a unique column); enforceColumnConstraints will advance on lane changes.
+    const prevHash = seqIdx > 0 ? state.nodeHashes[seqIdx - 1] : undefined;
+    const prevCol = prevHash ? (state.nodesByHash[prevHash]?.commitIndex ?? 0) : 0;
+    commitIndex = options.commitIndex ?? prevCol;
   } else {
     commitIndex = Math.max(0, options.commitIndex ?? state.nodeHashes.length);
   }
 
   let branchId = options.branchId;
-  let createdFreshBranch = false;
 
   if (!branchId) {
     const laneNodes = Object.values(state.nodesByHash)
@@ -1512,26 +1689,46 @@ export function insertNode(state: LaneState, options: InsertNodeOptions = {}): G
     }
   }
 
+  // If no active branch covers this spot on targetLane, create a new branch directly
+  // with this node as its initialNode (avoiding dummy [0,0] interval displacement).
   if (!branchId) {
+    const parentBranchId = resolveNaturalParentForLane(state, targetLane);
     const created = createBranch(state, {
+      parentBranchId,
       targetLane,
-      initialNode: false,
+      initialNode: {
+        hash,
+        commitIndex,
+        laneIndex: targetLane,
+        ...(options.title !== undefined ? { title: options.title } : {}),
+        ...(options.author !== undefined ? { author: options.author } : {}),
+        ...(timestamp !== undefined ? { timestamp } : {}),
+        ...(options.message !== undefined ? { message: options.message } : {}),
+        ...(options.description !== undefined ? { description: options.description } : {}),
+        ...(options.color !== undefined ? { color: options.color } : {}),
+        ...(options.parents !== undefined ? { parents: options.parents } : {}),
+        ...(options.insertAtSequenceIndex !== undefined
+          ? { insertAtSequenceIndex: options.insertAtSequenceIndex }
+          : {}),
+        ...(options.mode !== undefined ? { mode: options.mode } : {}),
+      },
     });
-    branchId = created.branch.id;
-    createdFreshBranch = true;
+    return created.node!;
   }
 
   if (!state.branches[branchId]) {
+    const parentBranchId = branchId === state.rootBranchId
+      ? undefined
+      : resolveNaturalParentForLane(state, targetLane);
     state.branches[branchId] = {
       id: branchId,
       name: branchId,
       color: DEFAULT_BRANCH_COLOR,
       commits: [],
       isOngoing: true,
-      ...(branchId !== state.rootBranchId ? { parentBranchId: state.rootBranchId } : {}),
+      ...(parentBranchId ? { parentBranchId } : {}),
     };
     state.branchOrder.push(branchId);
-    createdFreshBranch = true;
   }
 
   const existingBranchNodes = getBranchNodes(state, branchId);
@@ -1559,12 +1756,23 @@ export function insertNode(state: LaneState, options: InsertNodeOptions = {}): G
   if (options.insertAtSequenceIndex !== undefined) {
     const idx = Math.max(0, Math.min(state.nodeHashes.length, options.insertAtSequenceIndex));
     state.nodeHashes.splice(idx, 0, hash);
+  } else {
+    // Insert into sequential list near commitIndex while preserving existing order
+    let insertPos = state.nodeHashes.length;
+    for (let i = 0; i < state.nodeHashes.length; i += 1) {
+      const existing = state.nodesByHash[state.nodeHashes[i]!];
+      if (existing && (existing.commitIndex ?? 0) > commitIndex) {
+        insertPos = i;
+        break;
+      }
+    }
+    state.nodeHashes.splice(insertPos, 0, hash);
   }
   recomputeLayout(state);
 
   if (
     options.mode !== "free" &&
-    (createdFreshBranch || existingBranchNodes.length === 0) &&
+    existingBranchNodes.length === 0 &&
     branchId !== state.rootBranchId &&
     options.laneIndex !== undefined
   ) {
@@ -1655,9 +1863,29 @@ export function connectNodes(state: LaneState, sourceId: string, targetId: strin
   const target = state.nodesByHash[targetId];
   if (!source || !target || sourceId === targetId) return false;
 
-  const sourceStep = source.commitIndex ?? 0;
-  const targetStep = target.commitIndex ?? 0;
-  const [fromId, toId] = sourceStep <= targetStep ? [sourceId, targetId] : [targetId, sourceId];
+  // Check whether sourceId is already reachable as a descendant of targetId (cycle guard);
+  // otherwise honor the explicit source -> target direction selected by the user.
+  const isTargetAncestorOfSource = (): boolean => {
+    const stack = [...source.parents];
+    const seen = new Set<string>(stack);
+    while (stack.length > 0) {
+      const curr = stack.pop()!;
+      if (curr === targetId) return true;
+      const node = state.nodesByHash[curr];
+      if (!node) continue;
+      for (const p of node.parents) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          stack.push(p);
+        }
+      }
+    }
+    return false;
+  };
+
+  const [fromId, toId] = isTargetAncestorOfSource()
+    ? [targetId, sourceId]
+    : [sourceId, targetId];
 
   const toNode = state.nodesByHash[toId]!;
   if (!toNode.parents.includes(fromId)) {
@@ -1709,12 +1937,28 @@ export function moveNodesToSequenceIndex(
     ...remaining.slice(clampedIdx),
   ];
 
-  state.nodeHashes = nextOrder;
-  nextOrder.forEach((hash, idx) => {
-    const node = state.nodesByHash[hash];
-    if (node) node.commitIndex = idx;
-  });
+  // Update the sequential list for "Unique Step" while keeping parallel "Columns" intact:
+  // align only the moved group's base column to its neighbor and let enforceColumnConstraints
+  // advance any branch/merge lane-change dependencies.
+  const prevNeighbor = clampedIdx > 0 ? remaining[clampedIdx - 1] : undefined;
+  const nextNeighbor = clampedIdx < remaining.length ? remaining[clampedIdx] : undefined;
+  const targetBaseCol = prevNeighbor
+    ? (state.nodesByHash[prevNeighbor]?.commitIndex ?? 0)
+    : nextNeighbor
+      ? Math.max(0, (state.nodesByHash[nextNeighbor]?.commitIndex ?? 0))
+      : 0;
+  const currentMinCol = Math.min(
+    ...movedOrdered.map((h) => state.nodesByHash[h]?.commitIndex ?? 0),
+  );
+  const deltaCol = targetBaseCol - currentMinCol;
+  for (const h of movedOrdered) {
+    const node = state.nodesByHash[h];
+    if (node) {
+      node.commitIndex = Math.max(0, (node.commitIndex ?? 0) + deltaCol);
+    }
+  }
 
+  state.nodeHashes = nextOrder;
   recomputeLayout(state);
 }
 
@@ -1812,12 +2056,51 @@ function resolveInsertBetweenParent(
 ): string {
   const lowerBranches = state.signedLaneBranches[insertBetween.lower] ?? [];
   const upperBranches = state.signedLaneBranches[insertBetween.upper] ?? [];
-  const lowerBranch = lowerBranches[0];
-  const upperBranch = upperBranches[0];
-  if (lowerBranch && upperBranch) {
-    return findLowestCommonAncestorBranch(state, lowerBranch, upperBranch);
+  let bestParent = state.rootBranchId;
+  let bestDepth = -1;
+  for (const lb of lowerBranches) {
+    for (const ub of upperBranches) {
+      const candidate = findLowestCommonAncestorBranch(state, lb, ub);
+      const depth = getBranchDepth(state, candidate);
+      if (depth > bestDepth) {
+        bestDepth = depth;
+        bestParent = candidate;
+      }
+    }
   }
-  return state.rootBranchId;
+  return bestParent;
+}
+
+/**
+ * Returns true when increasing slot indices inside `targetCluster.getVirtualLanes()` map to
+ * DECREASING physical lane indices (due to an odd number of `.reverse()` reflections along
+ * negative-side ancestors in `getPhysicalLanes()`).
+ */
+function isClusterSlotOrderReversed(
+  state: LaneState,
+  clusterByBranch: Map<string, LaneCluster>,
+  branchId: string,
+): boolean {
+  let reversed = false;
+  let currId: string | undefined = branchId;
+  const seen = new Set<string>();
+  while (currId && currId !== state.rootBranchId && !seen.has(currId)) {
+    seen.add(currId);
+    const parentId: string | undefined = state.branches[currId]?.parentBranchId;
+    if (!parentId) break;
+    const parentCluster = clusterByBranch.get(parentId);
+    const childCluster = clusterByBranch.get(currId);
+    if (parentCluster && childCluster) {
+      const vLanes = parentCluster.getVirtualLanes();
+      const pIdx = vLanes.findIndex((l) => l.includes(parentCluster));
+      const cIdx = vLanes.findIndex((l) => l.includes(childCluster));
+      if (pIdx >= 0 && cIdx >= 0 && cIdx < pIdx) {
+        reversed = !reversed;
+      }
+    }
+    currId = parentId;
+  }
+  return reversed;
 }
 
 /**
@@ -1830,18 +2113,44 @@ function spliceBranchIntoBetweenGap(
   branchId: string,
   parentId: string,
   insertBetween: InsertBetweenLanes,
+  isNewlyCreated = false,
 ): void {
+  // For newly created branches, build the undisturbed cluster layout WITHOUT `branchId` so
+  // auto-scoring cannot prematurely displace existing slots or shift rootLaneIndex.
+  const savedBranch = isNewlyCreated ? state.branches[branchId] : undefined;
+  const savedOrderIdx = isNewlyCreated ? state.branchOrder.indexOf(branchId) : -1;
+  if (savedBranch) {
+    delete state.branches[branchId];
+    if (savedOrderIdx >= 0) state.branchOrder.splice(savedOrderIdx, 1);
+  }
+
   const { rootCluster, clusterByBranch } = buildClusterTree(state);
   resolveVirtualLanesRecursive(rootCluster, state.clusterLanes, false);
 
+  if (savedBranch) {
+    state.branches[branchId] = savedBranch;
+    if (savedOrderIdx >= 0) {
+      state.branchOrder.splice(savedOrderIdx, 0, branchId);
+    } else {
+      state.branchOrder.push(branchId);
+    }
+  }
+
   const parentCluster = clusterByBranch.get(parentId);
-  const movingCluster = clusterByBranch.get(branchId);
-  if (!parentCluster || !movingCluster) return;
+  if (!parentCluster) return;
 
   const physicalClusters = rootCluster.getPhysicalLanes();
-  const vLanes = parentCluster.getVirtualLanes().map((lane) => [...lane]);
-  const parentSlotIndex = vLanes.findIndex((lane) => lane.includes(parentCluster));
-  const fromSlot = vLanes.findIndex((lane) => lane.includes(movingCluster));
+  const actualRootIdx = Math.max(
+    0,
+    physicalClusters.findIndex((lane) =>
+      lane.some((c) => c.interval.branchId === state.rootBranchId),
+    ),
+  );
+  const vLanes = parentCluster.getVirtualLanes().map((lane) =>
+    lane.map((item) => (item === parentCluster ? SELF_TOKEN : item.interval.branchId)),
+  );
+  const parentSlotIndex = vLanes.findIndex((lane) => lane.includes(SELF_TOKEN));
+  const fromSlot = vLanes.findIndex((lane) => lane.includes(branchId));
   if (parentSlotIndex < 0) return;
 
   const directChildren = new Set(parentCluster.childClusters.map((c) => c.interval.branchId));
@@ -1857,7 +2166,7 @@ function spliceBranchIntoBetweenGap(
   };
 
   const slotOfPhysicalLane = (signedLane: number): number | undefined => {
-    const pIdx = signedLane + state.rootLaneIndex;
+    const pIdx = signedLane + actualRootIdx;
     if (pIdx < 0 || pIdx >= physicalClusters.length) return undefined;
     const laneClusters = physicalClusters[pIdx]!;
     if (laneClusters.some((c) => c.interval.branchId === parentId)) {
@@ -1866,9 +2175,7 @@ function spliceBranchIntoBetweenGap(
     for (const c of laneClusters) {
       const owner = findDirectChildOwner(c.interval.branchId);
       if (owner && owner !== branchId) {
-        const slot = vLanes.findIndex((lane) =>
-          lane.some((item) => item.interval.branchId === owner),
-        );
+        const slot = vLanes.findIndex((lane) => lane.includes(owner));
         if (slot >= 0) return slot;
       }
     }
@@ -1892,19 +2199,17 @@ function spliceBranchIntoBetweenGap(
     if (anchorSlot !== undefined) {
       spliceIndex = anchorSlot > parentSlotIndex ? anchorSlot + 1 : anchorSlot;
     } else {
-      spliceIndex = insertBetween.upper > 0 ? vLanes.length : 0;
+      const isMirrored = isClusterSlotOrderReversed(state, clusterByBranch, parentId);
+      const wantHighSlot = isMirrored ? insertBetween.upper <= 0 : insertBetween.upper > 0;
+      spliceIndex = wantHighSlot ? vLanes.length : 0;
     }
   }
 
   if (fromSlot >= 0) {
-    vLanes[fromSlot] = vLanes[fromSlot]!.filter((c) => c !== movingCluster);
+    vLanes[fromSlot] = vLanes[fromSlot]!.filter((item) => item !== branchId);
   }
-  vLanes.splice(spliceIndex, 0, [movingCluster]);
-
-  const cleaned = vLanes.filter((lane) => lane.length > 0);
-  state.clusterLanes[parentId] = cleaned.map((lane) =>
-    lane.map((item) => (item === parentCluster ? SELF_TOKEN : item.interval.branchId)),
-  );
+  vLanes.splice(spliceIndex, 0, [branchId]);
+  state.clusterLanes[parentId] = vLanes.filter((lane) => lane.length > 0);
 }
 
 export function createBranch(
@@ -1920,6 +2225,9 @@ export function createBranch(
   }
   if (!parentBranchId && options.insertBetween) {
     parentBranchId = resolveInsertBetweenParent(state, options.insertBetween);
+  }
+  if (!parentBranchId && options.targetLane !== undefined) {
+    parentBranchId = resolveNaturalParentForLane(state, options.targetLane);
   }
   if (!parentBranchId || !state.branches[parentBranchId]) {
     parentBranchId = state.rootBranchId;
@@ -1966,12 +2274,12 @@ export function createBranch(
         if (timestamp === undefined) {
           timestamp = computeTimestampAtSequenceIndex(state, seqIdx);
         }
-        state.nodeHashes.forEach((existingHash, idx) => {
-          const existingNode = state.nodesByHash[existingHash];
-          if (!existingNode) return;
-          existingNode.commitIndex = idx >= seqIdx ? idx + 1 : idx;
-        });
-        finalCommitIndex = seqIdx;
+        const prevHash = seqIdx > 0 ? state.nodeHashes[seqIdx - 1] : undefined;
+        const prevCol = prevHash ? (state.nodesByHash[prevHash]?.commitIndex ?? 0) : 0;
+        finalCommitIndex = options.initialNode.commitIndex ?? Math.max(
+          prevCol,
+          fromNode ? (fromNode.commitIndex ?? 0) + 1 : 0,
+        );
       }
 
       const numSuffix = parseNumericSuffix(hash, "node-");
@@ -2001,7 +2309,7 @@ export function createBranch(
       if (preExistingParentSlots) {
         state.clusterLanes[parentBranchId] = preExistingParentSlots;
       }
-      spliceBranchIntoBetweenGap(state, id, parentBranchId, options.insertBetween);
+      spliceBranchIntoBetweenGap(state, id, parentBranchId, options.insertBetween, true);
       recomputeLayout(state);
       createdNode = state.nodesByHash[hash];
     } else {
@@ -2018,7 +2326,7 @@ export function createBranch(
       if (preExistingParentSlots) {
         state.clusterLanes[parentBranchId] = preExistingParentSlots;
       }
-      spliceBranchIntoBetweenGap(state, id, parentBranchId, options.insertBetween);
+      spliceBranchIntoBetweenGap(state, id, parentBranchId, options.insertBetween, true);
       recomputeLayout(state);
     } else {
       recomputeLayout(state);
@@ -2190,7 +2498,13 @@ export function moveBranchCluster(
   }
 
   // --- Mode B: Place onto targetSignedLane (existing occupied lane or immediate outer lane) ---
-  const targetPhysicalLane = targetSignedLane + state.rootLaneIndex;
+  const actualRootIdx = Math.max(
+    0,
+    physicalClusters.findIndex((lane) =>
+      lane.some((c) => c.interval.branchId === state.rootBranchId),
+    ),
+  );
+  const targetPhysicalLane = targetSignedLane + actualRootIdx;
   const parentPhysicalLane = physicalClusters.findIndex((lane) =>
     lane.some((c) => c.interval.branchId === parentId),
   );
@@ -2227,8 +2541,7 @@ export function moveBranchCluster(
         targetSlot = vLanes.length;
       }
     } else {
-      const parentSignedLane = parentPhysicalLane - state.rootLaneIndex;
-      const isMirrored = parentSignedLane < 0;
+      const isMirrored = isClusterSlotOrderReversed(state, clusterByBranch, parentId);
       const movedHigherThanParent = targetPhysicalLane > parentPhysicalLane;
 
       if (targetPhysicalLane === parentPhysicalLane) {

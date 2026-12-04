@@ -1,6 +1,7 @@
 import {
   cloneLaneState,
   compactCommitSteps,
+  compactEmptySteps,
   connectNodes,
   createBranch,
   createEmptyLaneState,
@@ -56,6 +57,7 @@ import {
 export {
   cloneLaneState,
   compactCommitSteps,
+  compactEmptySteps,
   connectNodes,
   createBranch,
   createEmptyLaneState,
@@ -163,7 +165,7 @@ export function createDefaultPlaygroundState(): LaneState {
         timestamp: baseTime + 240,
         branch: "main",
         parents: ["node-2"],
-        commitIndex: 4,
+        commitIndex: 2,
       },
     ],
     [
@@ -235,4 +237,61 @@ export function collectRenderEdges(state: LaneState): RenderEdge[] {
   }
 
   return edges;
+}
+
+export interface BranchMergeMilestone {
+  nodeHash: string;
+  timestamp: number;
+  kind: "branch" | "merge";
+}
+
+/**
+ * Collects the specific milestone nodes to highlight in the Dates Sidebar:
+ * - For a branch-off (`source -> target` where `target` is the first commit on its branch):
+ *   records `source` (the node on the parent branch FROM which we branched).
+ * - For a merge (`source -> target` where `target` is an existing branch receiving a cross-branch link):
+ *   records `target` (the node on the target branch TO which we merged).
+ */
+export function collectBranchMergeMilestones(state: LaneState): BranchMergeMilestone[] {
+  const firstCommitOfBranch = new Map<string, string>();
+  for (const branchId of state.branchOrder) {
+    const bNodes = getBranchNodes(state, branchId);
+    if (bNodes[0]) {
+      firstCommitOfBranch.set(branchId, bNodes[0].hash);
+    }
+  }
+
+  const byNodeHash = new Map<string, BranchMergeMilestone>();
+  const edges = collectRenderEdges(state);
+
+  for (const edge of edges) {
+    const sourceNode = state.nodesByHash[edge.source];
+    const targetNode = state.nodesByHash[edge.target];
+    if (!sourceNode || !targetNode) continue;
+    if (sourceNode.branch === targetNode.branch) continue;
+
+    const targetBranch = targetNode.branch ?? state.rootBranchId;
+    const isBranchStart =
+      targetNode.parents.length <= 1 &&
+      edge.type !== "merge" &&
+      firstCommitOfBranch.get(targetBranch) === targetNode.hash;
+
+    if (isBranchStart) {
+      if (!byNodeHash.has(sourceNode.hash)) {
+        byNodeHash.set(sourceNode.hash, {
+          nodeHash: sourceNode.hash,
+          timestamp: sourceNode.timestamp,
+          kind: "branch",
+        });
+      }
+    } else {
+      byNodeHash.set(targetNode.hash, {
+        nodeHash: targetNode.hash,
+        timestamp: targetNode.timestamp,
+        kind: "merge",
+      });
+    }
+  }
+
+  return Array.from(byNodeHash.values());
 }

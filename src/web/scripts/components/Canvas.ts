@@ -1,41 +1,132 @@
-import { resolveLayoutPositions, type LayoutMode, type LayoutOrientation } from "../layout/LayoutEngine.js";
 import {
-  connectGraphNodes,
-  deleteGraphNodes,
-  mergeGraphNodes,
-  moveGraphNodes,
-  splitGraphNodes,
-  normalizeLanes as normalizeGraphLanes,
-  type GraphState,
+  resolveLayoutPositions,
+  type LayoutMode,
+  type LayoutNode,
+  type LayoutOrientation,
+  type LayoutPosition,
+} from "../layout/LayoutEngine.js";
+import {
+  loadLocalRepositoryHistory,
+  loadRemoteRepositoryHistory,
+  parseHistoryPayload,
+  pickLocalRepositoryFolder,
+} from "../graph/CoreAdapter.js";
+import {
+  collectRenderEdges,
+  compactCommitSteps,
+  connectNodes,
+  createBranch,
+  createDefaultPlaygroundState,
+  deleteBranches,
+  deleteNodes,
+  deserializeLaneState,
+  editBranch,
+  editNode,
+  getBranchDepth,
+  getBranchLaneIndex,
+  getBranchNodes,
+  getClusterBranchIds,
+  getDisplayLanes,
+  getNextNodeId,
+  insertNode,
+  mergeBranches,
+  moveBranchCluster,
+  moveNodes,
+  moveNodesToSequenceIndex,
+  resetFreeOverrides,
+  serializeLaneState,
+  splitBranch,
+  type GraphNode as CommitNode,
+  type InsertBetweenLanes,
+  type LaneState,
+  type MoveMode,
 } from "../graph/GraphActions.js";
 
-interface CanvasNode {
+export interface CanvasOptions {
+  onToolChange?: (tool: string) => void;
+}
+
+export interface CanvasController {
+  setTool: (tool: string) => void;
+  undo: () => void;
+  redo: () => void;
+  getState: () => LaneState;
+}
+
+interface ClipboardItem {
+  node: CommitNode;
+  relLane: number;
+  relCommit: number;
+}
+
+interface ClipboardData {
+  items: ClipboardItem[];
+  internalEdges: Array<[number, number]>;
+  isCut: boolean;
+}
+
+interface LaneDropTarget {
+  kind: "existing" | "insert-between" | "out-of-bounds";
   laneIndex: number;
-  commitIndex: number;
-  branch: string;
-  title: string;
-  hash: string;
-  author: string;
-  timestamp: number;
-  message: string;
-  description: string;
-  color: string;
-  parents: string[];
-  connectionType: "commit" | "branch" | "merge" | "refactor";
+  insertBetween?: InsertBetweenLanes;
+  previewCoord?: number;
+  badgeText?: string;
 }
 
-interface CanvasBranch {
-  name: string;
-  description: string;
-  isOngoing: boolean;
-  color?: string;
+const DEFAULT_NODE_HEX = "#17191c";
+const DEFAULT_BRANCH_HEX = "#718da8";
+const DEFAULT_BLACK_HEX = "#000000";
+
+// 5 branch-layer thickness tiers: thicker, thick, normal, thin, thinner (capped at layer 4+)
+const DEPTH_STROKE_WIDTHS = [5, 4, 3, 2.2, 1.5] as const;
+const DEPTH_NODE_SIZES = [26, 23, 20, 17, 14] as const;
+const DEPTH_NODE_BORDERS = [4, 4, 3.5, 3, 2.5] as const;
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#039;",
+  })[ch] ?? ch);
 }
 
-export function createCanvas(container) {
-  container.innerHTML = `
+function timestampToDate(timestamp: number): string {
+  const date = new Date(timestamp * 1000);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function timestampToTime(timestamp: number): string {
+  const date = new Date(timestamp * 1000);
+  return [
+    String(date.getHours()).padStart(2, "0"),
+    String(date.getMinutes()).padStart(2, "0"),
+    String(date.getSeconds()).padStart(2, "0"),
+  ].join(":");
+}
+
+function isCustomColor(color: string | undefined, defaults: string[]): boolean {
+  if (!color) return false;
+  return !defaults.includes(color.toLowerCase());
+}
+
+export function createCanvas(
+  container: HTMLElement | null,
+  options: CanvasOptions = {},
+): CanvasController {
+  if (!container) {
+    throw new Error("Canvas container element was not found.");
+  }
+  const root: HTMLElement = container;
+
+  root.innerHTML = `
     <div class="canvas-grid" data-tool="select">
       <svg class="branch-svg" aria-hidden="true"></svg>
-      <div class="selection-box"></div>
+      <div class="selection-box" hidden></div>
       <svg class="lasso-svg" aria-hidden="true"></svg>
     </div>
     <div class="canvas-hotbar" aria-label="Canvas tools">
@@ -51,302 +142,421 @@ export function createCanvas(container) {
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18L18 6M6 18h4M6 18v-4M18 6h-4M18 6v4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span>Connect</span>
       </button>
+      <div class="hotbar-divider" aria-hidden="true"></div>
+      <button type="button" id="cluster-mode-toggle" class="active" title="Cluster unit lock (click to switch to Free mode)" aria-pressed="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 11V7a4 4 0 018 0v4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <span>Cluster</span>
+      </button>
     </div>
-    <div class="canvas-status"><span class="zoom-icon" aria-hidden="true">⌕</span><span id="canvas-status-text">100%</span></div>
+    <div class="canvas-status" title="Reset view to 100%"><span class="zoom-icon" aria-hidden="true">⌕</span><span id="canvas-status-text">100%</span></div>
     <div class="canvas-history">
-      <button type="button" id="canvas-undo" title="Undo" aria-label="Undo">
+      <button type="button" id="canvas-undo" title="Undo (Ctrl+Z)" aria-label="Undo">
         <span aria-hidden="true">↶</span>
       </button>
-      <button type="button" id="canvas-redo" title="Redo" aria-label="Redo">
+      <button type="button" id="canvas-redo" title="Redo (Ctrl+Y)" aria-label="Redo">
         <span aria-hidden="true">↷</span>
       </button>
     </div>
   `;
 
-  const grid = container.querySelector(".canvas-grid");
-  const statusText = container.querySelector("#canvas-status-text");
-  statusText.closest(".canvas-status").addEventListener("click", () => {
-    scale = 1;
-    pan = { x: -80, y: -(laneTop - container.clientHeight / 2) };
-    grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
-    statusText.textContent = "100%";
-  });
-  const selectionBox = container.querySelector(".selection-box");
+  const grid = root.querySelector<HTMLElement>(".canvas-grid")!;
+  const branchSvg = grid.querySelector<SVGSVGElement>(".branch-svg")!;
+  const lassoSvg = grid.querySelector<SVGSVGElement>(".lasso-svg")!;
+  const selectionBox = grid.querySelector<HTMLElement>(".selection-box")!;
+  const statusPill = root.querySelector<HTMLElement>(".canvas-status")!;
+  const statusText = root.querySelector<HTMLElement>("#canvas-status-text")!;
+  const hotbar = root.querySelector<HTMLElement>(".canvas-hotbar")!;
+  const clusterToggleBtn = root.querySelector<HTMLButtonElement>("#cluster-mode-toggle")!;
+
   const laneSpacing = 128;
-  let laneTop = 50000;
+  const laneTop = 50000;
   const commitSpacing = 170;
   const commitLeft = 170;
 
   let activeTool = "select";
+  let moveMode: MoveMode = "cluster";
+  let autoConnectNewBranch = true;
+  let depthScaling = false;
   let pan = { x: 0, y: 0 };
   let scale = 1;
-  let canvasInitialized = false;
-  let layoutMode: LayoutMode = "standard";
-  let orientation: LayoutOrientation = "top-down";
-  let layoutPositions = new Map<string, { x: number; y: number }>();
-  let nodeCount = 0;
+  let layoutMode: LayoutMode = "unique";
+  let orientation: LayoutOrientation = "left-right";
+  let layoutPositions = new Map<string, LayoutPosition>();
+  let state: LaneState = createDefaultPlaygroundState();
   let selected = new Set<string>();
   let lastSelectedId: string | null = null;
-  let splitPendingBranch = null;
-  let copiedNodes: Array<{ id: string; data: CanvasNode }> | null = null;
-  let connectSource = null;
-  let cutNodes: Array<{ id: string; data: CanvasNode }> | null = null;
-  let lanes = new Set<number>([0]);
-  let nodes = new Map<string, CanvasNode>();
-  let branches = new Map<string, CanvasBranch>([
-    ["main", { name: "main", description: "Primary branch", isOngoing: true }],
-  ]);
-  let edgePairs = new Set<string>();
+  let connectSourceId: string | null = null;
+  let clipboard: ClipboardData | null = null;
+  let lastPointerCanvasPoint: LayoutPosition | null = null;
+  let lanePreviewEl: HTMLElement | null = null;
+  let draggingHotbarTool: "node" | "branch" | null = null;
+
   const undoStack: string[] = [];
   const redoStack: string[] = [];
 
-  function graphState(): GraphState {
-    return { nodes, branches, lanes, edgePairs };
+  function applyTransform(): void {
+    grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
   }
 
-  const statusLabels = {
-    select: "100%",
-    marquee: "Drag to select nodes",
-    lasso: "Draw to select nodes",
-    node: "Place node",
-    branch: "Create branch",
-    connect: "Connect nodes",
-    pan: "Pan canvas",
-  };
-
-  function snapshot() {
-    return JSON.stringify({
-      nodes: [...nodes.entries()],
-      branches: [...branches.entries()],
-      edges: [...edgePairs],
-      lanes: [...lanes],
-      nodeCount,
-    });
+  function updateStatusText(message?: string): void {
+    statusText.textContent = message ?? `${Math.round(scale * 100)}%`;
   }
 
-  function restore(value) {
-    const data = JSON.parse(value);
-    nodes = new Map(data.nodes);
-    branches = new Map(data.branches);
-    edgePairs = new Set(data.edges);
-    lanes = new Set(data.lanes);
-    nodeCount = data.nodeCount;
-    selected = new Set();
-    grid.querySelectorAll(".canvas-node").forEach((node) => node.remove());
-    grid.querySelectorAll(".canvas-edge").forEach((node) => node.remove());
-    for (const [id, node] of nodes) createElement(node, id);
-    formatPositions();
+  function centerViewport(resetZoom = false): void {
+    if (resetZoom) scale = 1;
+    const width = root.clientWidth || window.innerWidth || 960;
+    const height = root.clientHeight || window.innerHeight || 640;
+    if (orientation === "top-down") {
+      pan = {
+        x: width / 2 - laneTop * scale,
+        y: 12,
+      };
+    } else {
+      pan = {
+        x: 0,
+        y: height / 2 - laneTop * scale,
+      };
+    }
+    applyTransform();
+    updateStatusText();
   }
 
-  function saveAction() {
-    undoStack.push(snapshot());
-    if (undoStack.length > 10) undoStack.shift();
+  function saveAction(): void {
+    undoStack.push(serializeLaneState(state));
+    if (undoStack.length > 20) undoStack.shift();
     redoStack.length = 0;
   }
 
-  function undo() {
-    if (!undoStack.length) return;
-    redoStack.push(snapshot());
-    restore(undoStack.pop());
+  function restoreSnapshot(serialized: string): void {
+    state = deserializeLaneState(serialized);
+    selected.clear();
+    lastSelectedId = null;
+    connectSourceId = null;
+    document.querySelectorAll(".editor-popover").forEach((editor) => editor.remove());
+    syncRender(true);
   }
 
-  function redo() {
-    if (!redoStack.length) return;
-    undoStack.push(snapshot());
-    restore(redoStack.pop());
+  function undo(): void {
+    const prev = undoStack.pop();
+    if (!prev) return;
+    redoStack.push(serializeLaneState(state));
+    restoreSnapshot(prev);
   }
 
-  window.addEventListener("gittrail:undo", undo);
-  window.addEventListener("gittrail:redo", redo);
-  window.addEventListener("gittrail:layout", (event) => {
-    saveAction();
-    const customEvent = event as CustomEvent<{ layout?: LayoutMode }>;
-    const requested = customEvent.detail?.layout ?? "standard";
-    layoutMode = requested;
-    formatPositions();
-  });
-  window.addEventListener("gittrail:orientation", (event) => {
-    saveAction();
-    const customEvent = event as CustomEvent<{ orientation?: LayoutOrientation }>;
-    orientation = customEvent.detail?.orientation === "left-right" ? "left-right" : "top-down";
-    formatPositions();
-  });
-
-  function setTool(tool) {
-    if (tool === activeTool && ["node", "branch", "connect"].includes(tool)) {
-      tool = "select";
-    }
-    activeTool = tool;
-    grid.dataset.tool = tool;
-    statusText.textContent = `${Math.round(scale * 100)}%`;
-    if (tool !== "connect") connectSource = null;
-    container.querySelectorAll(".canvas-hotbar button").forEach((button) => {
-      button.classList.toggle("active", button.dataset.tool === tool);
-    });
+  function redo(): void {
+    const next = redoStack.pop();
+    if (!next) return;
+    undoStack.push(serializeLaneState(state));
+    restoreSnapshot(next);
   }
 
-  const hotbar = container.querySelector(".canvas-hotbar");
-  hotbar.querySelectorAll("button").forEach((button) => {
-    button.addEventListener("click", () => setTool(button.dataset.tool));
-    button.addEventListener("dragstart", (event) => {
-      event.dataTransfer.setData("text/tool", button.dataset.tool);
-    });
-
-    container.querySelector("#canvas-undo").addEventListener("click", () => undo());
-    container.querySelector("#canvas-redo").addEventListener("click", () => redo());
-  });
-
-  grid.addEventListener("dragover", (event) => event.preventEvent?.() ?? event.preventDefault());
-  grid.addEventListener("drop", (event) => {
-    event.preventDefault();
-    const tool = event.dataTransfer.getData("text/tool");
-    if (tool !== "node" && tool !== "branch") return;
-    const point = toCanvasPoint(event);
-    const laneLocation = laneAtPoint(point.x, point.y);
-    let laneIndex = laneLocation.nearest;
-    if (!laneLocation.isOnLane) insertLane(laneIndex);
-    const commitIndex = commitAtPoint(point.x, point.y);
-    if (tool === "branch") {
-      const branch = splitPendingBranch ?? nextBranchName();
-      splitPendingBranch = null;
-      branches.set(branch, { name: branch, description: "", isOngoing: true });
-      createNode(point.x, laneIndexToY(laneIndex), { laneIndex, commitIndex, branch });
-    } else {
-      const laneNodes = [...nodes.entries()].filter(([, node]) => node.laneIndex === laneIndex)
-        .sort((a, b) => a[1].commitIndex - b[1].commitIndex);
-      let branch = null;
-      for (let index = 0; index < laneNodes.length - 1; index += 1) {
-        const left = laneNodes[index];
-        const right = laneNodes[index + 1];
-        if (left[1].branch === right[1].branch &&
-            left[1].commitIndex < commitIndex &&
-            right[1].commitIndex > commitIndex) {
-          branch = left[1].branch;
-          break;
-        }
-      }
-      if (!branch) {
-        const mainNodes = laneNodes.filter(([, node]) => node.branch === "main");
-        if (mainNodes.some(([, node]) => node.commitIndex < commitIndex) &&
-            mainNodes.some(([, node]) => node.commitIndex > commitIndex)) branch = "main";
-      }
-      if (!branch) branch = ongoingBranchOnLane(laneIndex);
-      createNode(point.x, laneIndexToY(laneIndex), {
-        laneIndex,
-        commitIndex,
-        branch: branch ?? nextBranchName(),
-      });
-    }
-  });
-
-  function toCanvasPoint(event) {
-    const rect = container.getBoundingClientRect();
+  function toCanvasPoint(event: { clientX: number; clientY: number }): LayoutPosition {
+    const rect = root.getBoundingClientRect();
     return {
       x: (event.clientX - rect.left - pan.x) / scale,
       y: (event.clientY - rect.top - pan.y) / scale,
     };
   }
 
-  function laneIndexToY(index) {
-    return laneTop - index * laneSpacing;
+  function laneCoord(laneIndex: number): number {
+    return orientation === "top-down"
+      ? laneTop + laneIndex * laneSpacing
+      : laneTop - laneIndex * laneSpacing;
   }
 
-  function laneIndexToX(index) {
-    return laneTop - index * laneSpacing;
+  function commitAtPoint(x: number, y: number): number {
+    const raw = orientation === "top-down"
+      ? (y - commitLeft) / commitSpacing
+      : (x - commitLeft) / commitSpacing;
+    return Math.max(0, Math.round(raw));
   }
 
-  function commitY(index) {
-    return laneTop + index * commitSpacing;
-  }
-
-  function nodePositionX(node) {
-    return layoutPositions.get(node.hash)?.x
-      ?? (orientation === "left-right"
-        ? commitX(node.commitIndex, node.laneIndex)
-        : laneIndexToX(node.laneIndex));
-  }
-
-  function nodePositionY(node) {
-    return layoutPositions.get(node.hash)?.y
-      ?? (orientation === "left-right"
-        ? laneIndexToY(node.laneIndex)
-        : commitY(node.commitIndex));
-  }
-
-  function laneAtPoint(x: number, y: number) {
-    const coordinate = orientation === "top-down" ? x : y;
-    const ratio = (laneTop - coordinate) / laneSpacing;
-    const nearest = ratio >= 0 ? Math.round(ratio) : -Math.round(-ratio);
-    const distance = Math.abs(coordinate - laneIndexToY(nearest));
-    return { nearest, isOnLane: distance < laneSpacing * 0.28 };
-  }
-
-  function commitAtPoint(x: number, y: number) {
-    return Math.max(0, Math.round(
-      (orientation === "top-down" ? y - laneTop : x - commitLeft) / commitSpacing
-    ));
-  }
-
-  function commitX(index, laneIndex = 0) {
-    let stagger = 0;
-    if (layoutMode === "staggered" && laneIndex !== 0) stagger = laneIndex * 31;
-    if (layoutMode === "unique") stagger = laneIndex * 85;
-    if (orientation === "top-down") return laneIndexToY(laneIndex);
-    return commitLeft + index * commitSpacing + stagger;
-  }
-
-  function insertLane(index) {
-    if (lanes.has(index)) return;
-    if (index > 0) {
-      for (const node of nodes.values()) {
-        if (node.laneIndex >= index) node.laneIndex += 1;
+  function sequenceIndexAtPoint(point: LayoutPosition, excludeIds?: ReadonlySet<string>): number {
+    const targetCoord = orientation === "top-down" ? point.y : point.x;
+    let index = 0;
+    for (const hash of state.nodeHashes) {
+      if (excludeIds?.has(hash)) continue;
+      const node = state.nodesByHash[hash];
+      if (!node) continue;
+      const pos = nodePosition(node);
+      const nodeCoord = orientation === "top-down" ? pos.y : pos.x;
+      if (targetCoord >= nodeCoord) {
+        index += 1;
+      } else {
+        break;
       }
-      const shifted = [...lanes].map((lane) => lane >= index ? lane + 1 : lane);
-      lanes = new Set(shifted);
-    } else if (index < 0) {
-      for (const node of nodes.values()) {
-        if (node.laneIndex <= index) node.laneIndex -= 1;
-      }
-      const shifted = [...lanes].map((lane) => lane <= index ? lane - 1 : lane);
-      lanes = new Set(shifted);
     }
-    ensureLaneRange(index);
+    return index;
   }
 
-  function ensureLaneRange(targetIndex: number) {
-    if (targetIndex > 0) {
-      for (let lane = 1; lane <= targetIndex; lane += 1) lanes.add(lane);
-    } else if (targetIndex < 0) {
-      for (let lane = -1; lane >= targetIndex; lane -= 1) lanes.add(lane);
-    }
-    if (lanes.size === 0) lanes.add(0);
-  }
+  /**
+   * Resolves lane placement target:
+   * - Valid placeable lanes are ONLY occupied lanes + the 2 immediate outer guide lanes
+   *   (minOccupied - 1 and maxOccupied + 1). Anything further outward is out-of-bounds.
+   * - Insert-between is EXCLUSIVE to branch operations (allowInsertBetween = true) AND
+   *   only allowed between two OCCUPIED lanes (never involving the empty outer guide lanes).
+   */
+  function analyzeLaneTarget(
+    point: LayoutPosition,
+    allowInsertBetween: boolean,
+  ): LaneDropTarget {
+    const display = getDisplayLanes(state);
+    const validMin = display.minOccupied - 1;
+    const validMax = display.maxOccupied + 1;
+    const occupiedSet = new Set(display.occupied);
 
-  function normalizeLanes() {
-    const mainNodes = [...nodes.values()].filter((node) => node.branch === "main");
-    if (mainNodes.length) {
-      const mainLane = [...mainNodes].sort((a, b) => a.commitIndex - b.commitIndex)[0].laneIndex;
-      if (mainLane !== 0) {
-        for (const node of nodes.values()) node.laneIndex -= mainLane;
+    const coord = orientation === "top-down" ? point.x : point.y;
+    const ratio = orientation === "top-down"
+      ? (coord - laneTop) / laneSpacing
+      : (laneTop - coord) / laneSpacing;
+
+    if (ratio < validMin - 0.35 || ratio > validMax + 0.35) {
+      return {
+        kind: "out-of-bounds",
+        laneIndex: Math.max(validMin, Math.min(validMax, Math.round(ratio))),
+      };
+    }
+
+    const nearest = Math.max(validMin, Math.min(validMax, Math.round(ratio)));
+    const dist = Math.abs(ratio - nearest);
+
+    if (allowInsertBetween && dist > 0.25) {
+      const lower = Math.floor(ratio);
+      const upper = Math.ceil(ratio);
+      if (occupiedSet.has(lower) && occupiedSet.has(upper)) {
+        const midLane = (lower + upper) / 2;
+        const midpointCoord = orientation === "top-down"
+          ? laneTop + midLane * laneSpacing
+          : laneTop - midLane * laneSpacing;
+        return {
+          kind: "insert-between",
+          laneIndex: upper > 0 ? upper : lower,
+          insertBetween: { lower, upper },
+          previewCoord: midpointCoord,
+          badgeText: "+",
+        };
       }
     }
 
-    const used = new Set([...nodes.values()].map((node) => node.laneIndex));
-    used.add(0);
-    const positive = [...used].filter((lane) => lane > 0).sort((a, b) => a - b);
-    const positiveMap = new Map(positive.map((lane, index) => [lane, index + 1]));
-    const negative = [...used].filter((lane) => lane < 0).sort((a, b) => b - a);
-    const negativeMap = new Map(negative.map((lane, index) => [lane, -(index + 1)]));
-    for (const node of nodes.values()) {
-      if (node.laneIndex > 0) node.laneIndex = positiveMap.get(node.laneIndex);
-      else if (node.laneIndex < 0) node.laneIndex = negativeMap.get(node.laneIndex);
-    }
-    lanes = new Set([...nodes.values()].map((node) => node.laneIndex));
+    return {
+      kind: "existing",
+      laneIndex: nearest,
+    };
   }
 
-  function formatPositions() {
-    laneTop = laneTop || 50000;
-    layoutPositions = resolveLayoutPositions(nodes, {
+  function showLanePreview(target: LaneDropTarget | null): void {
+    if (!target || target.kind !== "insert-between" || target.previewCoord === undefined) {
+      hideLanePreview();
+      return;
+    }
+
+    if (!lanePreviewEl) {
+      lanePreviewEl = document.createElement("div");
+      lanePreviewEl.innerHTML = `<span>+</span><div class="lane-line"></div>`;
+      grid.appendChild(lanePreviewEl);
+    }
+
+    lanePreviewEl.className =
+      orientation === "top-down"
+        ? "lane-row lane-row--vertical lane-preview"
+        : "lane-row lane-preview";
+    if (orientation === "top-down") {
+      lanePreviewEl.style.left = `${target.previewCoord}px`;
+      lanePreviewEl.style.removeProperty("top");
+    } else {
+      lanePreviewEl.style.top = `${target.previewCoord}px`;
+      lanePreviewEl.style.removeProperty("left");
+    }
+    const badge = lanePreviewEl.querySelector("span");
+    if (badge) badge.textContent = target.badgeText ?? "+";
+  }
+
+  function hideLanePreview(): void {
+    if (lanePreviewEl) {
+      lanePreviewEl.remove();
+      lanePreviewEl = null;
+    }
+  }
+
+  function nodePosition(
+    node: CommitNode,
+    overrides?: Map<string, LayoutPosition>,
+  ): LayoutPosition {
+    const overridden = overrides?.get(node.hash);
+    if (overridden) return overridden;
+    const computed = layoutPositions.get(node.hash);
+    if (computed) return computed;
+    const commitIdx = node.commitIndex ?? 0;
+    const laneIdx = node.laneIndex ?? 0;
+    return orientation === "top-down"
+      ? { x: laneCoord(laneIdx), y: commitLeft + commitIdx * commitSpacing }
+      : { x: commitLeft + commitIdx * commitSpacing, y: laneCoord(laneIdx) };
+  }
+
+  function previewNodePosition(
+    node: CommitNode,
+    targetLane: number,
+    targetCommit: number,
+  ): LayoutPosition {
+    const stagger = layoutMode === "staggered" ? targetLane * 31 : 0;
+    if (orientation === "top-down") {
+      return {
+        x: laneCoord(targetLane),
+        y: commitLeft + targetCommit * commitSpacing + stagger,
+      };
+    }
+    return {
+      x: commitLeft + targetCommit * commitSpacing + stagger,
+      y: laneCoord(targetLane),
+    };
+  }
+
+  function findNodeAtPlacement(
+    point: LayoutPosition,
+    laneIndex: number,
+    commitIndex: number,
+    isExistingLane: boolean,
+  ): string | null {
+    for (const hash of state.nodeHashes) {
+      const node = state.nodesByHash[hash];
+      if (!node) continue;
+      const pos = nodePosition(node);
+      if (Math.hypot(pos.x - point.x, pos.y - point.y) <= 24) {
+        return hash;
+      }
+      if (
+        isExistingLane &&
+        layoutMode !== "unique" &&
+        (node.laneIndex ?? 0) === laneIndex &&
+        (node.commitIndex ?? 0) === commitIndex
+      ) {
+        return hash;
+      }
+    }
+    return null;
+  }
+
+  function setTool(tool: string): void {
+    let nextTool = tool;
+    if (nextTool === activeTool && ["node", "branch", "connect"].includes(nextTool)) {
+      nextTool = "select";
+    }
+    activeTool = nextTool;
+    grid.dataset.tool = nextTool;
+    if (nextTool !== "connect") connectSourceId = null;
+    if (nextTool !== "branch") hideLanePreview();
+
+    hotbar.querySelectorAll<HTMLButtonElement>("button[data-tool]").forEach((button) => {
+      button.classList.toggle("active", button.dataset.tool === nextTool);
+    });
+
+    if (nextTool === "connect") {
+      updateStatusText("Select source node");
+    } else {
+      updateStatusText();
+    }
+    options.onToolChange?.(nextTool);
+  }
+
+  function setMoveMode(mode: MoveMode): void {
+    moveMode = mode;
+    const isCluster = mode === "cluster";
+    clusterToggleBtn.classList.toggle("active", isCluster);
+    clusterToggleBtn.setAttribute("aria-pressed", String(isCluster));
+    clusterToggleBtn.title = isCluster
+      ? "Cluster unit lock ON (click for Free mode)"
+      : "Free move mode ON (click for Cluster unit lock)";
+    const label = clusterToggleBtn.querySelector("span");
+    if (label) label.textContent = isCluster ? "Cluster" : "Free";
+  }
+
+  function updateSelectionClasses(): void {
+    grid.querySelectorAll<HTMLElement>(".canvas-node").forEach((el) => {
+      const id = el.dataset.nodeId ?? "";
+      el.classList.toggle("selected", selected.has(id));
+      el.classList.toggle("active-detail", id === lastSelectedId);
+    });
+    grid.querySelectorAll<HTMLElement>(".branch-label").forEach((label) => {
+      const branchId = label.dataset.branch ?? "";
+      const bNodes = getBranchNodes(state, branchId);
+      const allSelected = bNodes.length > 0 && bNodes.every((n) => selected.has(n.hash));
+      label.classList.toggle("selected", allSelected);
+    });
+  }
+
+  function selectNodeIds(ids: Iterable<string>, additive = false): void {
+    if (!additive) selected.clear();
+    let last: string | null = additive ? lastSelectedId : null;
+    for (const id of ids) {
+      if (state.nodesByHash[id]) {
+        selected.add(id);
+        last = id;
+      }
+    }
+    lastSelectedId = last;
+    updateSelectionClasses();
+  }
+
+  function isBranchFullySelected(branchId: string): boolean {
+    const branchNodeIds = getBranchNodes(state, branchId).map((n) => n.hash);
+    return branchNodeIds.length > 0 && branchNodeIds.every((id) => selected.has(id));
+  }
+
+  function toggleBranchSelection(branchId: string, additive: boolean): boolean {
+    const branchNodeIds = getBranchNodes(state, branchId).map((n) => n.hash);
+    const allAlreadySelected = isBranchFullySelected(branchId);
+
+    if (allAlreadySelected && (additive || selected.size === branchNodeIds.length)) {
+      branchNodeIds.forEach((id) => selected.delete(id));
+      if (lastSelectedId && !selected.has(lastSelectedId)) {
+        lastSelectedId = Array.from(selected)[selected.size - 1] ?? null;
+      }
+      updateSelectionClasses();
+      return false;
+    }
+
+    selectNodeIds(branchNodeIds, additive);
+    return true;
+  }
+
+  function getDepthTier(branchId: string | undefined): number {
+    if (!branchId) return 0;
+    return Math.min(DEPTH_STROKE_WIDTHS.length - 1, getBranchDepth(state, branchId));
+  }
+
+  function applyNodeVisualStyle(element: HTMLElement, node: CommitNode): void {
+    if (isCustomColor(node.color, [DEFAULT_NODE_HEX, DEFAULT_BLACK_HEX])) {
+      element.style.background = node.color;
+    } else {
+      element.style.removeProperty("background");
+    }
+
+    if (depthScaling) {
+      const tier = getDepthTier(node.branch);
+      const size = DEPTH_NODE_SIZES[tier]!;
+      const border = DEPTH_NODE_BORDERS[tier]!;
+      element.style.width = `${size}px`;
+      element.style.height = `${size}px`;
+      element.style.borderWidth = `${border}px`;
+    } else {
+      element.style.removeProperty("width");
+      element.style.removeProperty("height");
+      element.style.removeProperty("border-width");
+    }
+  }
+
+  function syncRender(rebuildNodes = false): void {
+    const layoutInput = new Map<string, LayoutNode>();
+    for (const hash of state.nodeHashes) {
+      const node = state.nodesByHash[hash];
+      if (!node) continue;
+      layoutInput.set(hash, {
+        laneIndex: node.laneIndex ?? 0,
+        commitIndex: node.commitIndex ?? 0,
+      });
+    }
+
+    layoutPositions = resolveLayoutPositions(layoutInput, {
       mode: layoutMode,
       orientation,
       commitLeft,
@@ -354,232 +564,401 @@ export function createCanvas(container) {
       laneTop,
       laneSpacing,
     });
-    if (!canvasInitialized) {
-      pan.y = -(laneTop - container.clientHeight / 2);
-      pan.x = -80;
-      grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
-      canvasInitialized = true;
+
+    if (rebuildNodes) {
+      grid.querySelectorAll(".canvas-node").forEach((el) => el.remove());
+    } else {
+      grid.querySelectorAll<HTMLElement>(".canvas-node").forEach((el) => {
+        const id = el.dataset.nodeId;
+        if (!id || !state.nodesByHash[id]) el.remove();
+      });
     }
-    normalizeLanes();
-    const populatedBranches = new Set([...nodes.values()].map((node) => node.branch));
-    for (const branchId of branches.keys()) {
-      if (branchId !== "main" && !populatedBranches.has(branchId)) branches.delete(branchId);
-    }
-    for (const [id, node] of nodes) {
-      const element = grid.querySelector(`[data-node-id="${id}"]`);
-      if (element) {
-        element.style.left = `${nodePositionX(node)}px`;
-        element.style.top = `${nodePositionY(node)}px`;
+
+    const fragment = document.createDocumentFragment();
+    for (const hash of state.nodeHashes) {
+      const node = state.nodesByHash[hash];
+      if (!node) continue;
+
+      let element = grid.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(hash)}"]`);
+      if (!element) {
+        element = createNodeElement(node);
+        fragment.appendChild(element);
+      } else {
+        updateNodeElement(element, node);
       }
+
+      const pos = nodePosition(node);
+      element.style.left = `${pos.x}px`;
+      element.style.top = `${pos.y}px`;
     }
+    if (fragment.childNodes.length > 0) {
+      grid.appendChild(fragment);
+    }
+
     renderLanes();
     renderBranchLabels();
     redrawEdges();
+    updateSelectionClasses();
   }
 
-  function renderLanes() {
-    grid.querySelectorAll(".lane-row").forEach((lane) => lane.remove());
-    for (const laneIndex of [...lanes].sort((a, b) => b - a)) {
-      const row = document.createElement("div");
-      row.className = "lane-row";
-      if (orientation === "top-down") {
-        row.style.left = `${laneIndexToY(laneIndex)}px`;
-        row.style.top = "28px";
-        row.style.bottom = "28px";
-        row.style.width = "1px";
-        row.style.height = "auto";
-        row.style.transform = "none";
-      } else {
-        row.style.top = `${laneIndexToY(laneIndex)}px`;
-      }
-      row.innerHTML = `<span>${laneIndex}</span><div class="lane-line"></div>`;
-      grid.appendChild(row);
+  function updateNodeElement(element: HTMLElement, node: CommitNode): void {
+    const branch = node.branch ? state.branches[node.branch] : undefined;
+    const titleEl = element.querySelector(".node-title");
+    if (titleEl) titleEl.textContent = node.title ?? node.hash;
+    const metaEl = element.querySelector(".node-meta");
+    if (metaEl) metaEl.textContent = branch?.name ?? node.branch ?? "";
+    const typeEl = element.querySelector(".node-type");
+    if (typeEl) {
+      typeEl.textContent = node.parents.length > 1 ? "MERGE" : "COMMIT";
     }
+    applyNodeVisualStyle(element, node);
   }
 
-  function nextBranchName() {
-    let index = 1;
-    while (branches.has(`branch-${index}`)) index += 1;
-    return `branch-${index}`;
-  }
-
-  function renderBranchLabels() {
-    grid.querySelectorAll(".branch-label").forEach((label) => label.remove());
-    for (const [branchId, branch] of branches) {
-      const branchNodes = [...nodes.entries()]
-        .filter(([, node]) => node.branch === branchId)
-        .sort((a, b) => a[1].commitIndex - b[1].commitIndex);
-      if (!branchNodes.length) continue;
-      const [firstId, firstNode] = branchNodes[0];
-      const element = grid.querySelector(`[data-node-id="${firstId}"]`);
-      if (!element) continue;
-      const label = document.createElement("button");
-      label.type = "button";
-      label.className = "branch-label";
-      label.dataset.branch = branchId;
-      label.textContent = branch.name;
-      label.style.left = `${nodePositionX(firstNode) - 76}px`;
-      label.style.top = `${nodePositionY(firstNode) - 29}px`;
-      label.addEventListener("click", (event) => {
-        event.stopPropagation();
-        if (event.ctrlKey || event.metaKey) {
-          const branchElementIds = [...nodes.entries()]
-            .filter(([, node]) => node.branch === branchId)
-            .map(([id]) => grid.querySelector(`[data-node-id="${id}"]`))
-            .filter(Boolean);
-          selectElements(branchElementIds, true);
-        } else {
-          openBranchEditor(branchId);
-        }
-      });
-      grid.appendChild(label);
-    }
-  }
-
-  function selectElements(elements, additive = false) {
-    if (!additive) selected.clear();
-    for (const element of elements) {
-      if (element) {
-        selected.add(element.dataset.nodeId);
-        lastSelectedId = element.dataset.nodeId;
-      }
-    }
-    grid.querySelectorAll(".canvas-node").forEach((node) => {
-      node.classList.toggle("selected", selected.has(node.dataset.nodeId));
-      node.classList.toggle("active-detail", node.dataset.nodeId === lastSelectedId);
-    });
-  }
-
-  function createElement(node, id) {
+  function createNodeElement(node: CommitNode): HTMLElement {
     const element = document.createElement("article");
     element.className = "canvas-node";
-    element.dataset.nodeId = id;
+    element.dataset.nodeId = node.hash;
     element.tabIndex = 0;
+    const branchName = (node.branch ? state.branches[node.branch]?.name : undefined) ?? node.branch ?? "";
+    const nodeType = node.parents.length > 1 ? "MERGE" : "COMMIT";
+
     element.innerHTML = `
       <span class="node-dot"></span>
       <div class="node-details">
-        <div class="node-type">COMMIT</div>
-        <div class="node-title">${escapeHtml(node.title)}</div>
-        <div class="node-meta">${escapeHtml(node.branch)}</div>
+        <div class="node-type">${nodeType}</div>
+        <div class="node-title">${escapeHtml(node.title ?? node.hash)}</div>
+        <div class="node-meta">${escapeHtml(branchName)}</div>
         <button class="node-edit" type="button" title="Edit commit" aria-label="Edit commit">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4.5-1 9.8-9.8a2 2 0 00-2.8-2.8L5.7 16.2 4 20zm10.8-12.2l2.8 2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </div>
     `;
-    grid.appendChild(element);
-    element.querySelector(".node-edit").addEventListener("pointerdown", (event) => {
+
+    applyNodeVisualStyle(element, node);
+
+    const editBtn = element.querySelector<HTMLButtonElement>(".node-edit");
+    editBtn?.addEventListener("pointerdown", (event) => event.stopPropagation());
+    editBtn?.addEventListener("click", (event) => {
       event.stopPropagation();
+      openNodeEditor(node.hash);
     });
-    element.querySelector(".node-edit").addEventListener("click", (event) => {
-      event.stopPropagation();
-      openNodeEditor(id);
-    });
+
     makeNodeInteractive(element);
+    return element;
   }
 
-  function escapeHtml(value) {
-    return String(value ?? "").replace(/[&<>"']/g, (character) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;",
-    })[character]);
-  }
+  function renderLanes(): void {
+    grid.querySelectorAll(".lane-row:not(.lane-preview)").forEach((el) => el.remove());
+    const fragment = document.createDocumentFragment();
+    const display = getDisplayLanes(state);
+    const guideSet = new Set(display.guides);
+    const allDisplayed = [...display.occupied, ...display.guides].sort((a, b) => b - a);
 
-  function timestampToDate(timestamp) {
-    const date = new Date(timestamp * 1000);
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    return `${year}-${month}-${day}`;
-  }
+    for (const laneIndex of allDisplayed) {
+      const row = document.createElement("div");
+      const isGuide = guideSet.has(laneIndex);
+      row.className = [
+        "lane-row",
+        orientation === "top-down" ? "lane-row--vertical" : "",
+        isGuide ? "lane-row--guide" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
 
-  function timestampToTime(timestamp) {
-    const date = new Date(timestamp * 1000);
-    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
-  }
-
-  function createNode(
-    x: number,
-    y: number,
-    options: Partial<{ laneIndex: number; commitIndex: number; branch: string }> = {},
-  ) {
-    saveAction();
-    nodeCount += 1;
-    const laneIndex = Number.isInteger(options.laneIndex)
-      ? options.laneIndex
-      : laneAtPoint(x, y).nearest;
-    if (!lanes.has(laneIndex)) lanes.add(laneIndex);
-    const commitIndex = Number.isInteger(options.commitIndex)
-      ? options.commitIndex
-      : Math.max(0, Math.round((x - commitLeft) / commitSpacing));
-    const branch = options.branch ?? "main";
-    const id = `node-${nodeCount}`;
-    const node: CanvasNode = {
-      laneIndex,
-      commitIndex,
-      branch,
-      title: `Node ${String(nodeCount).padStart(2, "0")}`,
-      hash: id,
-      author: "",
-      timestamp: Math.floor(Date.now() / 1000),
-      message: "",
-      description: "",
-      color: "#17191c",
-      parents: [],
-      connectionType: "commit",
-    };
-    nodes.set(id, node);
-    if (!branches.has(branch)) branches.set(branch, { name: branch, description: "", isOngoing: true });
-    createElement(node, id);
-    formatPositions();
-    selectElements([grid.querySelector(`[data-node-id="${id}"]`)]);
-    return id;
-  }
-
-  function branchNodes(branch) {
-    return [...nodes.entries()].filter(([, node]) => node.branch === branch)
-      .sort((a, b) => a[1].commitIndex - b[1].commitIndex);
-  }
-
-  function ongoingBranchOnLane(laneIndex) {
-    const laneBranches = new Set(
-      [...nodes.entries()]
-        .filter(([, node]) => node.laneIndex === laneIndex)
-        .map(([, node]) => node.branch)
-    );
-    for (const branchId of laneBranches) {
-      if (branches.get(branchId)?.isOngoing) return branchId;
+      const coord = laneCoord(laneIndex);
+      if (orientation === "top-down") {
+        row.style.left = `${coord}px`;
+      } else {
+        row.style.top = `${coord}px`;
+      }
+      row.innerHTML = `<span>${laneIndex}</span><div class="lane-line"></div>`;
+      fragment.appendChild(row);
     }
-    return null;
+
+    grid.appendChild(fragment);
   }
 
-  function makeNodeInteractive(element) {
-    element.addEventListener("pointerdown", (event) => {
+  function renderBranchLabels(): void {
+    grid.querySelectorAll(".branch-label").forEach((label) => label.remove());
+    const fragment = document.createDocumentFragment();
+
+    for (const branchId of state.branchOrder) {
+      const branch = state.branches[branchId];
+      if (!branch) continue;
+      const bNodes = getBranchNodes(state, branchId);
+      const firstNode = bNodes[0];
+      if (!firstNode) continue;
+
+      const pos = nodePosition(firstNode);
+      const label = document.createElement("button");
+      label.type = "button";
+      label.className = "branch-label";
+      label.dataset.branch = branchId;
+      label.textContent = branch.name;
+
+      if (isCustomColor(branch.color, [DEFAULT_BRANCH_HEX, DEFAULT_BLACK_HEX])) {
+        label.style.borderLeft = `3px solid ${branch.color}`;
+      }
+
+      if (orientation === "top-down") {
+        label.style.left = `${pos.x - 86}px`;
+        label.style.top = `${pos.y - 34}px`;
+      } else {
+        label.style.left = `${pos.x - 76}px`;
+        label.style.top = `${pos.y - 29}px`;
+      }
+
+      makeBranchLabelInteractive(label, branchId);
+      fragment.appendChild(label);
+    }
+
+    grid.appendChild(fragment);
+  }
+
+  function makeBranchLabelInteractive(label: HTMLElement, branchId: string): void {
+    label.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
       event.stopPropagation();
+
+      if (event.ctrlKey || event.metaKey) {
+        toggleBranchSelection(branchId, true);
+        return;
+      }
+
+      const startBranchLane = getBranchLaneIndex(state, branchId) ?? 0;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      let dragging = false;
+
+      const clusterIds = moveMode === "cluster"
+        ? getClusterBranchIds(state, branchId)
+        : [branchId];
+      const movedNodes = Object.values(state.nodesByHash).filter(
+        (n) => n.branch && clusterIds.includes(n.branch),
+      );
+      const startCommits = new Map(movedNodes.map((n) => [n.hash, n.commitIndex ?? 0]));
+      const startLanes = new Map(movedNodes.map((n) => [n.hash, n.laneIndex ?? 0]));
+      const startPoint = toCanvasPoint(event);
+      const startPointerLane = analyzeLaneTarget(startPoint, false).laneIndex;
+
+      label.setPointerCapture(event.pointerId);
+
+      const move = (moveEvent: PointerEvent): void => {
+        if (!dragging && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 5) {
+          dragging = true;
+          label.classList.add("dragging");
+        }
+        if (!dragging) return;
+
+        const point = toCanvasPoint(moveEvent);
+        const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
+        showLanePreview(dropTarget);
+
+        const laneOffset = dropTarget.laneIndex - startPointerLane;
+        const commitOffset = orientation === "top-down"
+          ? Math.round((moveEvent.clientY - startY) / scale / commitSpacing)
+          : Math.round((moveEvent.clientX - startX) / scale / commitSpacing);
+
+        const overrides = new Map<string, LayoutPosition>();
+        for (const node of movedNodes) {
+          const nextLane = (startLanes.get(node.hash) ?? 0) + laneOffset;
+          const nextCommit = Math.max(0, (startCommits.get(node.hash) ?? 0) + commitOffset);
+          const pos = previewNodePosition(node, nextLane, nextCommit);
+          overrides.set(node.hash, pos);
+          const el = grid.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node.hash)}"]`);
+          if (el) {
+            el.style.left = `${pos.x}px`;
+            el.style.top = `${pos.y}px`;
+          }
+        }
+        redrawEdges(overrides);
+      };
+
+      const up = (upEvent: PointerEvent): void => {
+        label.removeEventListener("pointermove", move);
+        label.removeEventListener("pointerup", up);
+        label.classList.remove("dragging");
+        hideLanePreview();
+
+        if (!dragging) {
+          const nowSelected = toggleBranchSelection(branchId, false);
+          if (nowSelected) {
+            openBranchEditor(branchId);
+          } else {
+            document.querySelectorAll(".editor-popover").forEach((editor) => editor.remove());
+          }
+          return;
+        }
+
+        const point = toCanvasPoint(upEvent);
+        const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
+        const laneOffset = dropTarget.laneIndex - startPointerLane;
+        const commitOffset = orientation === "top-down"
+          ? Math.round((upEvent.clientY - startY) / scale / commitSpacing)
+          : Math.round((upEvent.clientX - startX) / scale / commitSpacing);
+
+        if (
+          dropTarget.kind === "out-of-bounds" ||
+          (laneOffset === 0 && commitOffset === 0 && !dropTarget.insertBetween)
+        ) {
+          syncRender();
+          return;
+        }
+
+        saveAction();
+        if (moveMode === "cluster") {
+          moveBranchCluster(
+            state,
+            branchId,
+            dropTarget.insertBetween ? dropTarget.laneIndex : startBranchLane + laneOffset,
+            layoutMode === "unique" ? 0 : commitOffset,
+            { ...(dropTarget.insertBetween ? { insertBetween: dropTarget.insertBetween } : {}) },
+          );
+        } else {
+          moveNodes(
+            state,
+            movedNodes.map((n) => n.hash),
+            laneOffset,
+            layoutMode === "unique" ? 0 : commitOffset,
+            { mode: "free" },
+          );
+        }
+
+        if (layoutMode === "unique" && commitOffset !== 0) {
+          const movedIds = new Set(movedNodes.map((n) => n.hash));
+          const seqIdx = sequenceIndexAtPoint(point, movedIds);
+          moveNodesToSequenceIndex(state, movedIds, seqIdx);
+        }
+        syncRender();
+      };
+
+      label.addEventListener("pointermove", move);
+      label.addEventListener("pointerup", up);
+    });
+  }
+
+  function redrawEdges(positionOverrides?: Map<string, LayoutPosition>): void {
+    branchSvg.replaceChildren();
+    const fragment = document.createDocumentFragment();
+    const edges = collectRenderEdges(state);
+
+    for (const edge of edges) {
+      const source = state.nodesByHash[edge.source];
+      const target = state.nodesByHash[edge.target];
+      if (!source || !target) continue;
+
+      const p1 = nodePosition(source, positionOverrides);
+      const p2 = nodePosition(target, positionOverrides);
+
+      let d: string;
+      if (orientation === "top-down") {
+        const top = p1.y <= p2.y ? p1 : p2;
+        const bottom = p1.y <= p2.y ? p2 : p1;
+        const curve = Math.max(28, Math.abs(bottom.y - top.y) * 0.45);
+        d = `M ${top.x} ${top.y} C ${top.x} ${top.y + curve}, ${bottom.x} ${bottom.y - curve}, ${bottom.x} ${bottom.y}`;
+      } else {
+        const left = p1.x <= p2.x ? p1 : p2;
+        const right = p1.x <= p2.x ? p2 : p1;
+        const curve = Math.max(28, Math.abs(right.x - left.x) * 0.45);
+        d = `M ${left.x} ${left.y} C ${left.x + curve} ${left.y}, ${right.x - curve} ${right.y}, ${right.x} ${right.y}`;
+      }
+
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.classList.add("canvas-edge");
+      path.setAttribute("d", d);
+
+      const branchColor = state.branches[edge.branchId]?.color;
+      if (isCustomColor(branchColor, [DEFAULT_BRANCH_HEX, DEFAULT_BLACK_HEX])) {
+        path.style.stroke = branchColor!;
+      }
+      if (depthScaling) {
+        const tier = getDepthTier(edge.branchId);
+        path.style.strokeWidth = `${DEPTH_STROKE_WIDTHS[tier]!}px`;
+      }
+      fragment.appendChild(path);
+    }
+
+    for (const branchId of state.branchOrder) {
+      const branch = state.branches[branchId];
+      if (!branch?.isOngoing) continue;
+      const bNodes = getBranchNodes(state, branchId);
+      const last = bNodes[bNodes.length - 1];
+      if (!last) continue;
+
+      const pos = nodePosition(last, positionOverrides);
+      const d = orientation === "top-down"
+        ? `M ${pos.x} ${pos.y} C ${pos.x} ${pos.y + 28}, ${pos.x} ${pos.y + 72}, ${pos.x} ${pos.y + 180}`
+        : `M ${pos.x} ${pos.y} C ${pos.x + 28} ${pos.y}, ${pos.x + 72} ${pos.y}, ${pos.x + 180} ${pos.y}`;
+
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.classList.add("canvas-edge");
+      path.setAttribute("d", d);
+      if (isCustomColor(branch.color, [DEFAULT_BRANCH_HEX, DEFAULT_BLACK_HEX])) {
+        path.style.stroke = branch.color;
+      }
+      if (depthScaling) {
+        const tier = getDepthTier(branchId);
+        path.style.strokeWidth = `${DEPTH_STROKE_WIDTHS[tier]!}px`;
+      }
+      fragment.appendChild(path);
+    }
+
+    branchSvg.appendChild(fragment);
+  }
+
+  function getDraggedNodeGroup(anchorId: string): CommitNode[] {
+    const seedIds = selected.has(anchorId) ? Array.from(selected) : [anchorId];
+    if (moveMode === "free") {
+      return seedIds
+        .map((id) => state.nodesByHash[id])
+        .filter((n): n is CommitNode => Boolean(n));
+    }
+
+    const clusterBranches = new Set<string>();
+    for (const id of seedIds) {
+      const bId = state.nodesByHash[id]?.branch;
+      if (!bId) continue;
+      for (const member of getClusterBranchIds(state, bId)) {
+        clusterBranches.add(member);
+      }
+    }
+    return Object.values(state.nodesByHash).filter(
+      (n) => n.branch && clusterBranches.has(n.branch),
+    );
+  }
+
+  function makeNodeInteractive(element: HTMLElement): void {
+    element.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.stopPropagation();
+      const id = element.dataset.nodeId ?? "";
+      if (!state.nodesByHash[id]) return;
 
       if (activeTool === "connect") {
         const startX = event.clientX;
         const startY = event.clientY;
         const startPan = { ...pan };
         let moved = false;
-        const move = (moveEvent) => {
+        const move = (moveEvent: PointerEvent): void => {
           moved ||= Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 5;
           if (!moved) return;
           pan.x = startPan.x + moveEvent.clientX - startX;
           pan.y = startPan.y + moveEvent.clientY - startY;
-          grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
+          applyTransform();
         };
-        const up = () => {
+        const up = (): void => {
           element.removeEventListener("pointermove", move);
           element.removeEventListener("pointerup", up);
           if (moved) return;
-          if (!connectSource) {
-            connectSource = element;
-            statusText.textContent = "Select target node";
-          } else if (connectSource !== element) {
+          if (!connectSourceId) {
+            connectSourceId = id;
+            updateStatusText("Select target node");
+          } else if (connectSourceId !== id) {
             saveAction();
-            connectGraphNodes(graphState(), connectSource.dataset.nodeId, element.dataset.nodeId);
-            connectSource = null;
-            statusText.textContent = "Connection created";
-            redrawEdges();
+            connectNodes(state, connectSourceId, id);
+            connectSourceId = null;
+            updateStatusText("Connection created");
+            syncRender();
           }
         };
         element.addEventListener("pointermove", move);
@@ -587,164 +966,254 @@ export function createCanvas(container) {
         return;
       }
 
-      if (activeTool === "select") {
-        selectElements([element], event.ctrlKey || event.metaKey);
+      if (activeTool !== "select" && activeTool !== "node" && activeTool !== "branch") {
+        return;
       }
 
-      if (activeTool !== "select" && activeTool !== "node" && activeTool !== "branch") return;
-      if (activeTool === "node" || activeTool === "branch") {
-        selectElements([element], event.ctrlKey || event.metaKey);
+      const isAdditive = event.ctrlKey || event.metaKey;
+      const wasSelected = selected.has(id);
+      const wasSoleSelected = wasSelected && selected.size === 1;
+
+      if (!wasSelected) {
+        selectNodeIds([id], isAdditive);
       }
-      element.setPointerCapture(event.pointerId);
-      const id = element.dataset.nodeId;
-      const metadata = nodes.get(id);
-      const draggedIds = new Set(selected.has(id) ? selected : [id]);
-      const branchItems = [...nodes.entries()].filter(([nodeId]) => draggedIds.has(nodeId));
-      const startIndexes = new Map(branchItems.map(([nodeId, node]) => [nodeId, node.commitIndex]));
-      const startLanes = new Map(branchItems.map(([nodeId, node]) => [nodeId, node.laneIndex]));
+
       const startX = event.clientX;
       const startY = event.clientY;
-      const startLane = metadata.laneIndex;
-      const move = (moveEvent) => {
+      const anchorPoint = toCanvasPoint(event);
+      const startPointerLane = analyzeLaneTarget(anchorPoint, false).laneIndex;
+
+      const previewGroup = getDraggedNodeGroup(id);
+      const startCommits = new Map(previewGroup.map((n) => [n.hash, n.commitIndex ?? 0]));
+      const startLanes = new Map(previewGroup.map((n) => [n.hash, n.laneIndex ?? 0]));
+      const draggedIds = selected.has(id) ? Array.from(selected) : [id];
+      let hasDragged = false;
+
+      element.setPointerCapture(event.pointerId);
+
+      const move = (moveEvent: PointerEvent): void => {
+        if (!hasDragged && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 4) {
+          hasDragged = true;
+          element.classList.add("dragging");
+        }
+        if (!hasDragged) return;
+
         const point = toCanvasPoint(moveEvent);
+        const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
+        showLanePreview(dropTarget);
+
+        const laneOffset = dropTarget.laneIndex - startPointerLane;
         const commitOffset = orientation === "top-down"
           ? Math.round((moveEvent.clientY - startY) / scale / commitSpacing)
           : Math.round((moveEvent.clientX - startX) / scale / commitSpacing);
-        const laneLocation = laneAtPoint(point.x, point.y);
-        const laneOffset = (laneLocation.nearest - startLane);
-        for (const [nodeId, node] of branchItems) {
-          const nodeElement = grid.querySelector(`[data-node-id="${nodeId}"]`);
-          if (orientation === "top-down") {
-            nodeElement.style.left = `${laneIndexToY((startLanes.get(nodeId) ?? 0) + laneOffset)}px`;
-            nodeElement.style.top = `${commitY((startIndexes.get(nodeId) ?? 0) + commitOffset)}px`;
-          } else {
-            nodeElement.style.left = `${commitX((startIndexes.get(nodeId) ?? 0) + commitOffset, node.laneIndex)}px`;
-            nodeElement.style.top = `${laneIndexToY((startLanes.get(nodeId) ?? 0) + laneOffset)}px`;
+
+        const overrides = new Map<string, LayoutPosition>();
+        for (const node of previewGroup) {
+          const nextLane = (startLanes.get(node.hash) ?? 0) + laneOffset;
+          const nextCommit = Math.max(0, (startCommits.get(node.hash) ?? 0) + commitOffset);
+          const pos = previewNodePosition(node, nextLane, nextCommit);
+          overrides.set(node.hash, pos);
+          const el = grid.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node.hash)}"]`);
+          if (el) {
+            el.style.left = `${pos.x}px`;
+            el.style.top = `${pos.y}px`;
           }
         }
-        redrawEdges();
+        redrawEdges(overrides);
       };
-      const up = (upEvent) => {
-        saveAction();
+
+      const up = (upEvent: PointerEvent): void => {
+        element.removeEventListener("pointermove", move);
+        element.removeEventListener("pointerup", up);
+        element.classList.remove("dragging");
+        hideLanePreview();
+
+        if (!hasDragged) {
+          if (isAdditive && wasSelected) {
+            selected.delete(id);
+            if (lastSelectedId === id) {
+              lastSelectedId = Array.from(selected)[selected.size - 1] ?? null;
+            }
+            updateSelectionClasses();
+          } else if (!isAdditive && wasSoleSelected) {
+            selected.clear();
+            lastSelectedId = null;
+            updateSelectionClasses();
+          } else if (!isAdditive && wasSelected) {
+            selectNodeIds([id], false);
+          }
+          return;
+        }
+
         const point = toCanvasPoint(upEvent);
-        const laneLocation = laneAtPoint(point.x, point.y);
-        const targetLane = laneLocation.isOnLane ? laneLocation.nearest : laneLocation.nearest;
-        insertLane(targetLane);
+        const dropTarget = analyzeLaneTarget(point, moveMode === "cluster");
+        const laneOffset = dropTarget.laneIndex - startPointerLane;
         const commitOffset = orientation === "top-down"
           ? Math.round((upEvent.clientY - startY) / scale / commitSpacing)
           : Math.round((upEvent.clientX - startX) / scale / commitSpacing);
-        const laneOffset = targetLane - startLane;
-        moveGraphNodes(
-          graphState(),
-          branchItems.map(([nodeId]) => nodeId),
+
+        if (
+          dropTarget.kind === "out-of-bounds" ||
+          (laneOffset === 0 && commitOffset === 0 && !dropTarget.insertBetween)
+        ) {
+          syncRender();
+          return;
+        }
+
+        saveAction();
+        moveNodes(
+          state,
+          draggedIds,
           laneOffset,
-          commitOffset,
+          layoutMode === "unique" ? 0 : commitOffset,
+          {
+            mode: moveMode,
+            ...(dropTarget.insertBetween ? { insertBetween: dropTarget.insertBetween } : {}),
+          },
         );
-        formatPositions();
-        element.removeEventListener("pointermove", move);
-        element.removeEventListener("pointerup", up);
+
+        if (layoutMode === "unique" && commitOffset !== 0) {
+          const movedSet = new Set(previewGroup.map((n) => n.hash));
+          const seqIdx = sequenceIndexAtPoint(point, movedSet);
+          moveNodesToSequenceIndex(state, movedSet, seqIdx);
+        }
+
+        syncRender();
       };
+
       element.addEventListener("pointermove", move);
       element.addEventListener("pointerup", up);
     });
   }
 
-  function redrawEdges() {
-    const svg = grid.querySelector(".branch-svg");
-    svg.replaceChildren();
-    const pairs = new Set(edgePairs);
-    const grouped = new Map();
-    for (const [id, node] of nodes) {
-      if (!grouped.has(node.branch)) grouped.set(node.branch, []);
-      grouped.get(node.branch).push({ id, ...node });
-    }
-    for (const branchNodes of grouped.values()) {
-      branchNodes.sort((a, b) => a.commitIndex - b.commitIndex);
-      for (let index = 0; index < branchNodes.length - 1; index += 1) {
-        const left = branchNodes[index];
-        const right = branchNodes[index + 1];
-        pairs.add(`${left.id}->${right.id}`);
-      }
-    }
-    for (const pair of pairs) {
-      const [sourceId, targetId] = pair.split("->");
-      const source = nodes.get(sourceId);
-      const target = nodes.get(targetId);
-      if (!source || !target) continue;
-      const x1 = nodePositionX(source);
-      const y1 = nodePositionY(source);
-      const x2 = nodePositionX(target);
-      const y2 = nodePositionY(target);
-      const left = x1 <= x2 ? { x: x1, y: y1 } : { x: x2, y: y2 };
-      const right = x1 <= x2 ? { x: x2, y: y2 } : { x: x1, y: y1 };
-      const curve = Math.max(28, Math.abs(right.x - left.x) * 0.45);
-      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      path.classList.add("canvas-edge");
-      path.setAttribute("d", `M ${left.x} ${left.y} C ${left.x + curve} ${left.y}, ${right.x - curve} ${right.y}, ${right.x} ${right.y}`);
-      svg.appendChild(path);
+  function placeAtCanvasPoint(tool: "node" | "branch", point: LayoutPosition): void {
+    const allowInsertBetween = tool === "branch";
+    const laneTarget = analyzeLaneTarget(point, allowInsertBetween);
+    if (laneTarget.kind === "out-of-bounds") {
+      return;
     }
 
-    for (const [branchId, branch] of branches) {
-      if (!branch.isOngoing) continue;
-      const branchNodes = [...nodes.entries()]
-        .filter(([, node]) => node.branch === branchId)
-        .sort((a, b) => a[1].commitIndex - b[1].commitIndex);
-      if (!branchNodes.length) continue;
-      const last = nodes.get(branchNodes[branchNodes.length - 1][0]);
-      const x = nodePositionX(last);
-      const y = nodePositionY(last);
-      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      path.classList.add("canvas-edge");
-      path.setAttribute("d", `M ${x} ${y} C ${x + 28} ${y}, ${x + 72} ${y}, ${x + 180} ${y}`);
-      svg.appendChild(path);
+    const laneIndex = laneTarget.laneIndex;
+    const commitIndex = commitAtPoint(point.x, point.y);
+
+    const existingHit = findNodeAtPlacement(
+      point,
+      laneIndex,
+      commitIndex,
+      laneTarget.kind === "existing",
+    );
+    if (existingHit) {
+      selectNodeIds([existingHit], false);
+      return;
     }
+
+    const insertAtSequenceIndex =
+      layoutMode === "unique" ? sequenceIndexAtPoint(point) : undefined;
+
+    saveAction();
+    if (tool === "branch") {
+      const singleSelectedId =
+        autoConnectNewBranch && selected.size === 1 ? Array.from(selected)[0] : undefined;
+      createBranch(state, {
+        targetLane: laneIndex,
+        ...(laneTarget.insertBetween ? { insertBetween: laneTarget.insertBetween } : {}),
+        ...(singleSelectedId ? { fromNodeId: singleSelectedId } : {}),
+        initialNode: {
+          commitIndex,
+          laneIndex,
+          mode: moveMode,
+          ...(insertAtSequenceIndex !== undefined ? { insertAtSequenceIndex } : {}),
+        },
+      });
+      syncRender();
+      return;
+    }
+
+    insertNode(state, {
+      laneIndex,
+      commitIndex,
+      mode: moveMode,
+      ...(insertAtSequenceIndex !== undefined ? { insertAtSequenceIndex } : {}),
+    });
+    syncRender();
   }
 
-  function openNodeEditor(id) {
-    const node = nodes.get(id);
+  function openNodeEditor(id: string): void {
+    const node = state.nodesByHash[id];
     if (!node) return;
     document.querySelectorAll(".editor-popover").forEach((editor) => editor.remove());
+
+    const branchOptions = state.branchOrder
+      .map((bId) => {
+        const branch = state.branches[bId];
+        if (!branch) return "";
+        const selectedAttr = node.branch === bId ? "selected" : "";
+        return `<option value="${escapeHtml(bId)}" ${selectedAttr}>${escapeHtml(branch.name)}</option>`;
+      })
+      .join("");
+
     const dialog = document.createElement("div");
     dialog.className = "editor-popover";
     dialog.innerHTML = `
       <strong>Edit commit</strong>
-      <label>Title<input name="title" value="${escapeHtml(node.title)}"></label>
+      <label>Title<input name="title" value="${escapeHtml(node.title ?? node.hash)}"></label>
+      <label>Branch<select name="branch">${branchOptions}</select></label>
       <label>Author<input name="author" value="${escapeHtml(node.author)}"></label>
       <div class="datetime-row">
         <label>Date<input name="date" type="date" value="${timestampToDate(node.timestamp)}"></label>
         <label>Time<input name="time" type="time" step="1" value="${timestampToTime(node.timestamp)}"></label>
       </div>
       <label>Message<textarea name="message">${escapeHtml(node.message)}</textarea></label>
-      <label>Description<textarea name="description">${escapeHtml(node.description)}</textarea></label>
-      <label>Color<input name="color" type="color" value="${node.color}"></label>
+      <label>Description<textarea name="description">${escapeHtml(node.description ?? "")}</textarea></label>
+      <label>Color<input name="color" type="color" value="${escapeHtml(node.color || DEFAULT_NODE_HEX)}"></label>
       <div class="editor-actions"><button type="button" data-action="cancel">Cancel</button><button type="button" data-action="save">Save</button></div>
     `;
     document.body.appendChild(dialog);
-    (dialog.querySelector('[data-action="cancel"]') as HTMLButtonElement).onclick = () => dialog.remove();
-    (dialog.querySelector('[data-action="save"]') as HTMLButtonElement).onclick = () => {
+
+    dialog.querySelector<HTMLButtonElement>('[data-action="cancel"]')!.onclick = () => dialog.remove();
+    dialog.querySelector<HTMLButtonElement>('[data-action="save"]')!.onclick = () => {
       saveAction();
-      node.title = (dialog.querySelector('[name="title"]') as HTMLInputElement).value;
-      node.author = (dialog.querySelector('[name="author"]') as HTMLInputElement).value;
-      const dateValue = (dialog.querySelector('[name="date"]') as HTMLInputElement).value;
-      const timeValue = (dialog.querySelector('[name="time"]') as HTMLInputElement).value || "00:00:00";
-      node.timestamp = Number.isNaN(Date.parse(`${dateValue}T${timeValue}`))
-        ? node.timestamp
-        : Math.floor(Date.parse(`${dateValue}T${timeValue}`) / 1000);
-      node.message = (dialog.querySelector('[name="message"]') as HTMLTextAreaElement).value;
-      node.description = (dialog.querySelector('[name="description"]') as HTMLTextAreaElement).value;
-      node.color = (dialog.querySelector('[name="color"]') as HTMLInputElement).value;
+      const title = dialog.querySelector<HTMLInputElement>('[name="title"]')!.value;
+      const branchId = dialog.querySelector<HTMLSelectElement>('[name="branch"]')!.value;
+      const author = dialog.querySelector<HTMLInputElement>('[name="author"]')!.value;
+      const dateValue = dialog.querySelector<HTMLInputElement>('[name="date"]')!.value;
+      const timeValue = dialog.querySelector<HTMLInputElement>('[name="time"]')!.value || "00:00:00";
+      const parsedTimestamp = Date.parse(`${dateValue}T${timeValue}`);
+      const message = dialog.querySelector<HTMLTextAreaElement>('[name="message"]')!.value;
+      const description = dialog.querySelector<HTMLTextAreaElement>('[name="description"]')!.value;
+      const color = dialog.querySelector<HTMLInputElement>('[name="color"]')!.value;
+
+      editNode(state, id, {
+        title,
+        branchId,
+        author,
+        timestamp: Number.isNaN(parsedTimestamp) ? node.timestamp : Math.floor(parsedTimestamp / 1000),
+        message,
+        description,
+        color,
+      });
+
       dialog.remove();
-      formatPositions();
-      for (const [nodeId, value] of nodes) {
-        if (nodeId === id) grid.querySelector(`[data-node-id="${nodeId}"] .node-title`).textContent = value.title;
-      }
+      syncRender();
     };
   }
 
-  function openBranchEditor(branchId) {
-    const branch = branches.get(branchId);
+  function openBranchEditor(branchId: string): void {
+    const branch = state.branches[branchId];
     if (!branch) return;
     document.querySelectorAll(".editor-popover").forEach((editor) => editor.remove());
+
+    const isRoot = branchId === state.rootBranchId;
+    const parentOptions = state.branchOrder
+      .filter((candidateId) => candidateId !== branchId)
+      .map((candidateId) => {
+        const candidate = state.branches[candidateId];
+        if (!candidate) return "";
+        const selectedAttr = branch.parentBranchId === candidateId ? "selected" : "";
+        return `<option value="${escapeHtml(candidateId)}" ${selectedAttr}>${escapeHtml(candidate.name)}</option>`;
+      })
+      .join("");
+
     const dialog = document.createElement("div");
     dialog.className = "editor-popover";
     dialog.innerHTML = `
@@ -753,165 +1222,376 @@ export function createCanvas(container) {
         <label>Name<input name="name" value="${escapeHtml(branch.name)}"></label>
         <label class="ongoing-toggle"><input name="ongoing" type="checkbox" ${branch.isOngoing ? "checked" : ""}><span>Ongoing</span></label>
       </div>
-      <label>Description<textarea name="description">${escapeHtml(branch.description)}</textarea></label>
-      <label>Color<input name="color" type="color" value="${branch.color || "#718da8"}"></label>
+      ${!isRoot ? `<label>Parent branch<select name="parent">${parentOptions}</select></label>` : ""}
+      <label>Description<textarea name="description">${escapeHtml(branch.description ?? "")}</textarea></label>
+      <label>Color<input name="color" type="color" value="${escapeHtml(branch.color || DEFAULT_BRANCH_HEX)}"></label>
       <div class="editor-actions"><button type="button" data-action="cancel">Cancel</button><button type="button" data-action="save">Save</button></div>
     `;
     document.body.appendChild(dialog);
-    (dialog.querySelector('[data-action="cancel"]') as HTMLButtonElement).onclick = () => dialog.remove();
-    (dialog.querySelector('[data-action="save"]') as HTMLButtonElement).onclick = () => {
+
+    dialog.querySelector<HTMLButtonElement>('[data-action="cancel"]')!.onclick = () => dialog.remove();
+    dialog.querySelector<HTMLButtonElement>('[data-action="save"]')!.onclick = () => {
       saveAction();
-      branch.name = (dialog.querySelector('[name="name"]') as HTMLInputElement).value;
-      branch.description = (dialog.querySelector('[name="description"]') as HTMLTextAreaElement).value;
-      branch.color = (dialog.querySelector('[name="color"]') as HTMLInputElement).value;
-      branch.isOngoing = (dialog.querySelector('[name="ongoing"]') as HTMLInputElement).checked;
+      const name = dialog.querySelector<HTMLInputElement>('[name="name"]')!.value.trim() || branch.name;
+      const isOngoing = dialog.querySelector<HTMLInputElement>('[name="ongoing"]')!.checked;
+      const description = dialog.querySelector<HTMLTextAreaElement>('[name="description"]')!.value;
+      const color = dialog.querySelector<HTMLInputElement>('[name="color"]')!.value;
+      const parentSelect = dialog.querySelector<HTMLSelectElement>('[name="parent"]');
+
+      editBranch(state, branchId, {
+        name,
+        isOngoing,
+        description,
+        color,
+        ...(parentSelect ? { parentBranchId: parentSelect.value } : {}),
+      });
+
       dialog.remove();
-      formatPositions();
+      syncRender();
     };
   }
 
-  function deleteSelection() {
-    if (!selected.size) return;
-    saveAction();
-    deleteGraphNodes(graphState(), selected);
-    for (const id of selected) grid.querySelector(`[data-node-id="${id}"]`)?.remove();
-    selected.clear();
-    formatPositions();
+  function openLoadHistoryDialog(): void {
+    document.querySelectorAll(".editor-popover").forEach((editor) => editor.remove());
+    let activeSource: "json" | "local" | "remote" = "json";
+
+    const dialog = document.createElement("div");
+    dialog.className = "editor-popover";
+    dialog.innerHTML = `
+      <strong>Load History</strong>
+      <div class="load-source-tabs" role="tablist">
+        <button type="button" data-source="json" class="active">JSON File</button>
+        <button type="button" data-source="local">Local Repo</button>
+        <button type="button" data-source="remote">Online Repo</button>
+      </div>
+      <div class="load-panel" data-panel="json">
+        <label>Select GitTrail JSON file<input name="file" type="file" accept=".json,application/json"></label>
+      </div>
+      <div class="load-panel" data-panel="local" hidden>
+        <div class="folder-picker-row">
+          <button type="button" class="secondary-button" data-action="browse-folder">Choose Repository Folder…</button>
+          <input name="repoPath" type="text" readonly placeholder="No folder selected">
+        </div>
+      </div>
+      <div class="load-panel" data-panel="remote" hidden>
+        <label>Online Git repository URL<input name="repoUrl" type="url" placeholder="https://github.com/owner/repo.git"></label>
+      </div>
+      <div class="editor-error" role="alert"></div>
+      <div class="editor-actions">
+        <button type="button" data-action="cancel">Cancel</button>
+        <button type="button" data-action="load">Load</button>
+      </div>
+    `;
+    document.body.appendChild(dialog);
+
+    const fileInput = dialog.querySelector<HTMLInputElement>('[name="file"]')!;
+    const localInput = dialog.querySelector<HTMLInputElement>('[name="repoPath"]')!;
+    const browseFolderBtn = dialog.querySelector<HTMLButtonElement>('[data-action="browse-folder"]')!;
+    const remoteInput = dialog.querySelector<HTMLInputElement>('[name="repoUrl"]')!;
+    const errorEl = dialog.querySelector<HTMLElement>(".editor-error")!;
+    const loadBtn = dialog.querySelector<HTMLButtonElement>('[data-action="load"]')!;
+
+    browseFolderBtn.addEventListener("click", async () => {
+      errorEl.textContent = "";
+      browseFolderBtn.disabled = true;
+      browseFolderBtn.textContent = "Opening folder picker…";
+      try {
+        const picked = await pickLocalRepositoryFolder();
+        if (picked) {
+          localInput.value = picked;
+        }
+      } catch (err) {
+        errorEl.textContent = err instanceof Error ? err.message : "Could not open folder picker.";
+      } finally {
+        browseFolderBtn.disabled = false;
+        browseFolderBtn.textContent = "Choose Repository Folder…";
+      }
+    });
+
+    dialog.querySelectorAll<HTMLButtonElement>("[data-source]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        activeSource = (tab.dataset.source as "json" | "local" | "remote") ?? "json";
+        dialog.querySelectorAll<HTMLButtonElement>("[data-source]").forEach((btn) => {
+          btn.classList.toggle("active", btn === tab);
+        });
+        dialog.querySelectorAll<HTMLElement>("[data-panel]").forEach((panel) => {
+          panel.hidden = panel.dataset.panel !== activeSource;
+        });
+        errorEl.textContent = "";
+      });
+    });
+
+    dialog.querySelector<HTMLButtonElement>('[data-action="cancel"]')!.onclick = () => dialog.remove();
+
+    loadBtn.onclick = async () => {
+      errorEl.textContent = "";
+      loadBtn.disabled = true;
+      loadBtn.textContent = "Loading…";
+
+      try {
+        let nextState: LaneState;
+
+        if (activeSource === "json") {
+          const file = fileInput.files?.[0];
+          if (!file) {
+            throw new Error("Please select a JSON file to load.");
+          }
+          const parsed = JSON.parse(await file.text()) as unknown;
+          nextState = parseHistoryPayload(parsed);
+        } else if (activeSource === "local") {
+          const repoPath = localInput.value.trim();
+          if (!repoPath) {
+            throw new Error("Please enter a local repository path.");
+          }
+          const loaded = await loadLocalRepositoryHistory(repoPath);
+          nextState = loaded.state;
+        } else {
+          const repoUrl = remoteInput.value.trim();
+          if (!repoUrl) {
+            throw new Error("Please enter an online repository URL.");
+          }
+          const loaded = await loadRemoteRepositoryHistory(repoUrl);
+          nextState = loaded.state;
+        }
+
+        saveAction();
+        state = nextState;
+        if (layoutMode === "unique") {
+          compactCommitSteps(state);
+        }
+        selected.clear();
+        lastSelectedId = null;
+        dialog.remove();
+        syncRender(true);
+        centerViewport(false);
+      } catch (err) {
+        errorEl.textContent = err instanceof Error ? err.message : "Failed to load history.";
+      } finally {
+        loadBtn.disabled = false;
+        loadBtn.textContent = "Load";
+      }
+    };
   }
 
-  function splitSelection() {
+  function deleteSelection(): void {
     if (!selected.size) return;
     saveAction();
-    const branch = nextBranchName();
-    splitGraphNodes(graphState(), selected, branch);
+    deleteNodes(state, selected);
     selected.clear();
     lastSelectedId = null;
-    splitPendingBranch = branch;
-    setTool("branch");
-    formatPositions();
+    syncRender();
   }
 
-  function mergeSelection() {
+  function splitSelection(): void {
     if (!selected.size) return;
     saveAction();
-    mergeGraphNodes(graphState(), selected);
+    const created = splitBranch(state, selected);
     selected.clear();
-    formatPositions();
-  }
-
-  function cutSelection() {
-    if (!selected.size) return;
-    cutNodes = [...selected].map((id) => ({ id, data: structuredClone(nodes.get(id)) }));
-    deleteSelection();
-  }
-
-  function copySelection() {
-    if (!selected.size) return;
-    copiedNodes = [...selected].map((id) => ({ id, data: structuredClone(nodes.get(id)) }));
-  }
-
-  function pasteCopied(point) {
-    if (!copiedNodes) return;
-    saveAction();
-    const laneLocation = laneAtPoint(point.x, point.y);
-    const laneIndex = laneLocation.nearest;
-    const commitIndex = commitAtPoint(point.x, point.y);
-    for (const [offset, item] of copiedNodes.entries()) {
-      const id = `node-${++nodeCount}`;
-      nodes.set(id, { ...structuredClone(item.data), laneIndex, commitIndex: commitIndex + offset });
-      createElement(nodes.get(id), id);
+    lastSelectedId = null;
+    syncRender();
+    if (created) {
+      updateStatusText(`Split into ${created.name}`);
     }
-    formatPositions();
   }
 
-  function pasteCut(point) {
-    if (!cutNodes) return;
-    saveAction();
-    const laneLocation = laneAtPoint(point.x, point.y);
-    const laneIndex = laneLocation.nearest;
-    const commitIndex = commitAtPoint(point.x, point.y);
-    cutNodes.forEach((item, offset) => {
-      const id = `node-${++nodeCount}`;
-      nodes.set(id, { ...item.data, laneIndex, commitIndex: commitIndex + offset });
-      createElement(nodes.get(id), id);
-    });
-    cutNodes = null;
-    formatPositions();
-  }
-
-  grid.addEventListener("pointerdown", (event) => {
-    if (event.target.closest(".canvas-node") || event.target.closest(".branch-label")) return;
-    const point = toCanvasPoint(event);
-
-    if (activeTool === "node") {
-      const startX = event.clientX;
-      const startY = event.clientY;
-      let moved = false;
-      const startPanState = { ...pan };
-      const move = (moveEvent) => {
-        moved ||= Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 5;
-        if (!moved) return;
-        pan.x = startPanState.x + moveEvent.clientX - startX;
-        pan.y = startPanState.y + moveEvent.clientY - startY;
-        grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
-      };
-      const up = (upEvent) => {
-        grid.removeEventListener("pointermove", move);
-        grid.removeEventListener("pointerup", up);
-        if (moved) return;
-        const dropPoint = toCanvasPoint(upEvent);
-        const laneLocation = laneAtPoint(dropPoint.x, dropPoint.y);
-        const laneIndex = laneLocation.nearest;
-        if (!laneLocation.isOnLane) insertLane(laneIndex);
-        const commitIndex = commitAtPoint(dropPoint.x, dropPoint.y);
-        const laneNodes = [...nodes.entries()].filter(([, node]) => node.laneIndex === laneIndex)
-          .sort((a, b) => a[1].commitIndex - b[1].commitIndex);
-        let branch = null;
-        for (let index = 0; index < laneNodes.length - 1; index += 1) {
-          const left = laneNodes[index];
-          const right = laneNodes[index + 1];
-          if (left[1].branch === right[1].branch &&
-              left[1].commitIndex < commitIndex &&
-              right[1].commitIndex > commitIndex) branch = left[1].branch;
-        }
-        if (!branch) branch = ongoingBranchOnLane(laneIndex);
-        createNode(dropPoint.x, laneIndexToY(laneIndex), {
-          laneIndex, commitIndex, branch: branch ?? nextBranchName(),
-        });
-      };
-      grid.addEventListener("pointermove", move);
-      grid.addEventListener("pointerup", up);
+  function mergeSelection(): void {
+    if (!selected.size) return;
+    const distinctBranches = new Set(
+      Array.from(selected)
+        .map((id) => state.nodesByHash[id]?.branch)
+        .filter((b): b is string => Boolean(b)),
+    );
+    if (distinctBranches.size < 2) {
+      updateStatusText("Select nodes from 2+ branches");
       return;
     }
 
+    saveAction();
+    const result = mergeBranches(state, selected, { byNodeIds: true });
+    selected.clear();
+    lastSelectedId = null;
+    syncRender();
+    if (result) {
+      updateStatusText(`Merged into ${result.branch.name}`);
+    }
+  }
+
+  function copySelection(isCut = false): void {
+    if (!selected.size) return;
+    const selectedNodes = Array.from(selected)
+      .map((id) => state.nodesByHash[id])
+      .filter((n): n is CommitNode => Boolean(n))
+      .sort((a, b) => (a.commitIndex ?? 0) - (b.commitIndex ?? 0));
+
+    if (selectedNodes.length === 0) return;
+    const baseLane = selectedNodes[0]!.laneIndex ?? 0;
+    const baseCommit = selectedNodes[0]!.commitIndex ?? 0;
+    const indexByHash = new Map(selectedNodes.map((n, idx) => [n.hash, idx]));
+
+    const internalEdges: Array<[number, number]> = [];
+    for (const edge of collectRenderEdges(state)) {
+      const fromIdx = indexByHash.get(edge.source);
+      const toIdx = indexByHash.get(edge.target);
+      if (fromIdx !== undefined && toIdx !== undefined) {
+        internalEdges.push([fromIdx, toIdx]);
+      }
+    }
+
+    clipboard = {
+      items: selectedNodes.map((node) => ({
+        node: structuredClone(node),
+        relLane: (node.laneIndex ?? 0) - baseLane,
+        relCommit: (node.commitIndex ?? 0) - baseCommit,
+      })),
+      internalEdges,
+      isCut,
+    };
+
+    if (isCut) deleteSelection();
+  }
+
+  function pasteClipboard(point?: LayoutPosition): void {
+    if (!clipboard || clipboard.items.length === 0) return;
+    saveAction();
+
+    const targetPoint = point ?? lastPointerCanvasPoint ?? {
+      x: (root.clientWidth / 2 - pan.x) / scale,
+      y: (root.clientHeight / 2 - pan.y) / scale,
+    };
+    const baseLane = analyzeLaneTarget(targetPoint, false).laneIndex;
+    const baseCommit = commitAtPoint(targetPoint.x, targetPoint.y);
+
+    const createdIds: string[] = [];
+    for (const item of clipboard.items) {
+      const newId = getNextNodeId(state);
+      const targetLane = baseLane + item.relLane;
+      const targetCommit = Math.max(0, baseCommit + item.relCommit);
+      const branchId = item.node.branch && state.branches[item.node.branch]
+        ? item.node.branch
+        : undefined;
+
+      insertNode(state, {
+        hash: newId,
+        title: item.node.title ?? newId,
+        author: item.node.author,
+        timestamp: item.node.timestamp,
+        message: item.node.message,
+        description: item.node.description ?? "",
+        color: item.node.color,
+        commitIndex: targetCommit,
+        laneIndex: targetLane,
+        parents: [],
+        mode: moveMode,
+        ...(branchId ? { branchId } : {}),
+      });
+      createdIds.push(newId);
+    }
+
+    for (const [fromIdx, toIdx] of clipboard.internalEdges) {
+      const sourceId = createdIds[fromIdx];
+      const targetId = createdIds[toIdx];
+      if (sourceId && targetId) {
+        connectNodes(state, sourceId, targetId);
+      }
+    }
+
+    if (clipboard.isCut) clipboard = null;
+    syncRender();
+    selectNodeIds(createdIds);
+  }
+
+  // -------------------------------------------------------------------------
+  // Event Wiring
+  // -------------------------------------------------------------------------
+
+  statusPill.addEventListener("click", () => {
+    centerViewport(true);
+  });
+
+  hotbar.querySelectorAll<HTMLButtonElement>("button[data-tool]").forEach((button) => {
+    button.addEventListener("click", () => setTool(button.dataset.tool ?? "select"));
+    button.addEventListener("dragstart", (event) => {
+      const tool = button.dataset.tool;
+      draggingHotbarTool = tool === "branch" || tool === "node" ? tool : null;
+      event.dataTransfer?.setData("text/tool", tool ?? "");
+    });
+    button.addEventListener("dragend", () => {
+      draggingHotbarTool = null;
+      hideLanePreview();
+    });
+  });
+
+  clusterToggleBtn.addEventListener("click", () => {
+    setMoveMode(moveMode === "cluster" ? "free" : "cluster");
+  });
+
+  root.querySelector<HTMLButtonElement>("#canvas-undo")!.addEventListener("click", () => undo());
+  root.querySelector<HTMLButtonElement>("#canvas-redo")!.addEventListener("click", () => redo());
+
+  grid.addEventListener("pointermove", (event) => {
     if (activeTool === "branch") {
+      const target = analyzeLaneTarget(toCanvasPoint(event), true);
+      showLanePreview(target);
+    }
+  });
+
+  grid.addEventListener("pointerleave", () => {
+    if (activeTool === "branch") {
+      hideLanePreview();
+    }
+  });
+
+  grid.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    if (draggingHotbarTool === "branch") {
+      const target = analyzeLaneTarget(toCanvasPoint(event), true);
+      showLanePreview(target);
+    } else {
+      hideLanePreview();
+    }
+  });
+
+  grid.addEventListener("dragleave", (event) => {
+    if (event.target === grid) hideLanePreview();
+  });
+
+  grid.addEventListener("drop", (event) => {
+    event.preventDefault();
+    hideLanePreview();
+    draggingHotbarTool = null;
+    const tool = event.dataTransfer?.getData("text/tool");
+    if (tool !== "node" && tool !== "branch") return;
+    placeAtCanvasPoint(tool, toCanvasPoint(event));
+  });
+
+  grid.addEventListener("pointerdown", (event) => {
+    const target = event.target as Element | null;
+    if (target?.closest(".canvas-node") || target?.closest(".branch-label")) return;
+    if (event.button !== 0) return;
+
+    const point = toCanvasPoint(event);
+    lastPointerCanvasPoint = point;
+
+    if (activeTool === "node" || activeTool === "branch") {
+      const toolToPlace = activeTool;
       const startX = event.clientX;
       const startY = event.clientY;
-      let moved = false;
       const startPanState = { ...pan };
-      const move = (moveEvent) => {
+      let moved = false;
+      const move = (moveEvent: PointerEvent): void => {
         moved ||= Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 5;
         if (!moved) return;
+        hideLanePreview();
         pan.x = startPanState.x + moveEvent.clientX - startX;
         pan.y = startPanState.y + moveEvent.clientY - startY;
-        grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
+        applyTransform();
       };
-      const up = (upEvent) => {
+      const up = (upEvent: PointerEvent): void => {
         grid.removeEventListener("pointermove", move);
         grid.removeEventListener("pointerup", up);
+        hideLanePreview();
         if (moved) return;
-        const dropPoint = toCanvasPoint(upEvent);
-        const laneLocation = laneAtPoint(dropPoint.x, dropPoint.y);
-        const laneIndex = laneLocation.nearest;
-        if (!laneLocation.isOnLane) insertLane(laneIndex);
-        const branch = splitPendingBranch ?? nextBranchName();
-        splitPendingBranch = null;
-        branches.set(branch, { name: branch, description: "", isOngoing: true });
-        createNode(dropPoint.x, laneIndexToY(laneIndex), {
-          laneIndex,
-          commitIndex: commitAtPoint(dropPoint.x, dropPoint.y),
-          branch,
-        });
+        placeAtCanvasPoint(toolToPlace, toCanvasPoint(upEvent));
       };
       grid.addEventListener("pointermove", move);
       grid.addEventListener("pointerup", up);
@@ -925,44 +1605,44 @@ export function createCanvas(container) {
       selectionBox.style.top = `${start.y}px`;
       selectionBox.style.width = "0";
       selectionBox.style.height = "0";
-      const move = (moveEvent) => {
+
+      const move = (moveEvent: PointerEvent): void => {
         const current = toCanvasPoint(moveEvent);
-        const left = Math.min(start.x, current.x);
-        const top = Math.min(start.y, current.y);
-        const width = Math.abs(current.x - start.x);
-        const height = Math.abs(current.y - start.y);
-        selectionBox.style.left = `${left}px`;
-        selectionBox.style.top = `${top}px`;
-        selectionBox.style.width = `${width}px`;
-        selectionBox.style.height = `${height}px`;
+        selectionBox.style.left = `${Math.min(start.x, current.x)}px`;
+        selectionBox.style.top = `${Math.min(start.y, current.y)}px`;
+        selectionBox.style.width = `${Math.abs(current.x - start.x)}px`;
+        selectionBox.style.height = `${Math.abs(current.y - start.y)}px`;
       };
-      const up = (upEvent) => {
+
+      const up = (upEvent: PointerEvent): void => {
         const current = toCanvasPoint(upEvent);
         const left = Math.min(start.x, current.x);
         const right = Math.max(start.x, current.x);
         const top = Math.min(start.y, current.y);
         const bottom = Math.max(start.y, current.y);
-        const elements = [];
-        for (const [id, node] of nodes) {
-          const x = nodePositionX(node);
-          const y = nodePositionY(node);
-          if (x >= left && x <= right && y >= top && y <= bottom) {
-            elements.push(grid.querySelector(`[data-node-id="${id}"]`));
+
+        const hits: string[] = [];
+        for (const hash of state.nodeHashes) {
+          const node = state.nodesByHash[hash];
+          if (!node) continue;
+          const pos = nodePosition(node);
+          if (pos.x >= left && pos.x <= right && pos.y >= top && pos.y <= bottom) {
+            hits.push(hash);
           }
         }
-        selectElements(elements, upEvent.ctrlKey || upEvent.metaKey);
+        selectNodeIds(hits, upEvent.ctrlKey || upEvent.metaKey);
         selectionBox.hidden = true;
         grid.removeEventListener("pointermove", move);
         grid.removeEventListener("pointerup", up);
       };
+
       grid.addEventListener("pointermove", move);
       grid.addEventListener("pointerup", up);
       return;
     }
 
     if (activeTool === "lasso") {
-      const points = [point];
-      const lassoSvg = grid.querySelector(".lasso-svg");
+      const points: LayoutPosition[] = [point];
       lassoSvg.replaceChildren();
       const polygon = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
       polygon.setAttribute("fill", "rgba(168, 189, 210, 0.18)");
@@ -970,56 +1650,64 @@ export function createCanvas(container) {
       polygon.setAttribute("stroke-width", "1");
       polygon.setAttribute("stroke-dasharray", "5 4");
       lassoSvg.appendChild(polygon);
-      const move = (moveEvent) => {
+
+      const move = (moveEvent: PointerEvent): void => {
         points.push(toCanvasPoint(moveEvent));
         polygon.setAttribute("points", points.map((item) => `${item.x},${item.y}`).join(" "));
       };
-      const up = (upEvent) => {
+
+      const up = (upEvent: PointerEvent): void => {
         points.push(toCanvasPoint(upEvent));
-        const elements = [];
-        for (const [id, node] of nodes) {
-          const x = nodePositionX(node);
-          const y = nodePositionY(node);
+        const hits: string[] = [];
+        for (const hash of state.nodeHashes) {
+          const node = state.nodesByHash[hash];
+          if (!node) continue;
+          const { x, y } = nodePosition(node);
           let inside = false;
           for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
-            const xi = points[i].x;
-            const yi = points[i].y;
-            const xj = points[j].x;
-            const yj = points[j].y;
-            if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+            const pi = points[i]!;
+            const pj = points[j]!;
+            if (
+              ((pi.y > y) !== (pj.y > y)) &&
+              (x < ((pj.x - pi.x) * (y - pi.y)) / (pj.y - pi.y) + pi.x)
+            ) {
+              inside = !inside;
+            }
           }
-          if (inside) elements.push(grid.querySelector(`[data-node-id="${id}"]`));
+          if (inside) hits.push(hash);
         }
-        selectElements(elements, upEvent.ctrlKey || upEvent.metaKey);
+        selectNodeIds(hits, upEvent.ctrlKey || upEvent.metaKey);
         lassoSvg.replaceChildren();
         grid.removeEventListener("pointermove", move);
         grid.removeEventListener("pointerup", up);
       };
+
       grid.addEventListener("pointermove", move);
       grid.addEventListener("pointerup", up);
       return;
     }
 
     if (activeTool === "select") {
-      if (!point || !event.ctrlKey) selectElements([]);
+      if (!event.ctrlKey && !event.metaKey) selectNodeIds([]);
       startPan(event);
     } else if (activeTool === "pan" || activeTool === "connect") {
       startPan(event);
     }
   });
 
-  function startPan(event) {
+  function startPan(event: PointerEvent): void {
     grid.classList.add("dragging");
     grid.setPointerCapture(event.pointerId);
     const startX = event.clientX;
     const startY = event.clientY;
-    const startPan = { ...pan };
-    const move = (moveEvent) => {
-      pan.x = startPan.x + moveEvent.clientX - startX;
-      pan.y = startPan.y + moveEvent.clientY - startY;
-      grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
+    const startPanState = { ...pan };
+
+    const move = (moveEvent: PointerEvent): void => {
+      pan.x = startPanState.x + moveEvent.clientX - startX;
+      pan.y = startPanState.y + moveEvent.clientY - startY;
+      applyTransform();
     };
-    const up = () => {
+    const up = (): void => {
       grid.classList.remove("dragging");
       grid.removeEventListener("pointermove", move);
       grid.removeEventListener("pointerup", up);
@@ -1028,9 +1716,9 @@ export function createCanvas(container) {
     grid.addEventListener("pointerup", up);
   }
 
-  container.addEventListener("wheel", (event) => {
+  root.addEventListener("wheel", (event) => {
     event.preventDefault();
-    const rect = container.getBoundingClientRect();
+    const rect = root.getBoundingClientRect();
     const pointerX = event.clientX - rect.left;
     const pointerY = event.clientY - rect.top;
     const worldX = (pointerX - pan.x) / scale;
@@ -1041,85 +1729,196 @@ export function createCanvas(container) {
     pan.x = pointerX - worldX * scale;
     pan.y = pointerY - worldY * scale;
     if (scale === oldScale) return;
-    grid.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
-    statusText.textContent = `${Math.round(scale * 100)}%`;
+    applyTransform();
+    updateStatusText();
   }, { passive: false });
 
-  container.addEventListener("contextmenu", (event) => {
+  root.addEventListener("contextmenu", (event) => {
     event.preventDefault();
-    const branchLabel = event.target.closest(".branch-label");
+    document.querySelectorAll(".context-menu").forEach((menu) => menu.remove());
+
+    const target = event.target as Element | null;
+    const branchLabel = target?.closest<HTMLElement>(".branch-label");
+    const clickedNode = target?.closest<HTMLElement>(".canvas-node");
+    const clickPoint = toCanvasPoint(event);
+    lastPointerCanvasPoint = clickPoint;
+
+    if (clickedNode) {
+      const nodeId = clickedNode.dataset.nodeId ?? "";
+      if (nodeId && !selected.has(nodeId)) {
+        selectNodeIds([nodeId]);
+      }
+    }
+
     const menu = document.createElement("div");
     menu.className = "context-menu";
+
+    if (branchLabel?.dataset.branch) {
+      const branchId = branchLabel.dataset.branch;
+      const selectedBranches = new Set(
+        Array.from(selected)
+          .map((id) => state.nodesByHash[id]?.branch)
+          .filter((b): b is string => Boolean(b)),
+      );
+      const canMerge = selectedBranches.size >= 2;
+      const hasManualOverrides = getBranchNodes(state, branchId).some(
+        (n) => n.manualLaneIndex !== undefined,
+      );
+
+      menu.innerHTML = `
+        <button type="button" data-action="select-branch">Select Branch</button>
+        <button type="button" data-action="edit-branch">Edit Branch</button>
+        ${canMerge ? '<button type="button" data-action="merge">Merge Selected</button>' : ""}
+        ${hasManualOverrides ? '<button type="button" data-action="snap-cluster">Snap to Cluster</button>' : ""}
+        ${branchId !== state.rootBranchId ? '<div class="context-divider"></div><button type="button" data-action="delete-branch">Delete Branch</button>' : ""}
+      `;
+
+      menu.style.left = `${event.clientX}px`;
+      menu.style.top = `${event.clientY}px`;
+      document.body.appendChild(menu);
+
+      menu.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
+        button.onclick = () => {
+          const action = button.dataset.action;
+          if (action === "select-branch") toggleBranchSelection(branchId, true);
+          if (action === "edit-branch") openBranchEditor(branchId);
+          if (action === "merge") mergeSelection();
+          if (action === "snap-cluster") {
+            saveAction();
+            resetFreeOverrides(state, branchId);
+            syncRender();
+          }
+          if (action === "delete-branch") {
+            saveAction();
+            deleteBranches(state, [branchId]);
+            selected.clear();
+            lastSelectedId = null;
+            syncRender();
+          }
+          menu.remove();
+        };
+      });
+      return;
+    }
+
+    const selectedBranches = new Set(
+      Array.from(selected)
+        .map((id) => state.nodesByHash[id]?.branch)
+        .filter((b): b is string => Boolean(b)),
+    );
+    const hasManualInSelection = Array.from(selected).some(
+      (id) => state.nodesByHash[id]?.manualLaneIndex !== undefined,
+    );
+
     menu.innerHTML = `
       ${selected.size ? `
         <button type="button" data-action="copy">Copy</button>
         <button type="button" data-action="cut">Cut</button>
         <button type="button" data-action="delete">Delete</button>
-      ` : ""}
-      ${(cutNodes || copiedNodes) ? '<button type="button" data-action="paste">Paste</button>' : ""}
+      ` : `
+        <button type="button" data-action="new-node">New Node Here</button>
+        <button type="button" data-action="new-branch">New Branch Here</button>
+      `}
+      ${clipboard ? '<button type="button" data-action="paste">Paste</button>' : ""}
       ${selected.size ? `
         <div class="context-divider"></div>
-        <button type="button" data-action="split">Split</button>
-        <button type="button" data-action="merge">Merge</button>
+        <button type="button" data-action="split">Split to Branch</button>
+        ${selectedBranches.size >= 2 ? '<button type="button" data-action="merge">Merge Branches</button>' : ""}
+        ${hasManualInSelection ? '<button type="button" data-action="snap-all">Snap to Cluster</button>' : ""}
       ` : ""}
     `;
+
     menu.style.left = `${event.clientX}px`;
     menu.style.top = `${event.clientY}px`;
     document.body.appendChild(menu);
-    menu.querySelectorAll("button").forEach((button) => {
+
+    menu.querySelectorAll<HTMLButtonElement>("button").forEach((button) => {
       button.onclick = () => {
         const action = button.dataset.action;
+        if (action === "copy") copySelection(false);
+        if (action === "cut") copySelection(true);
         if (action === "delete") deleteSelection();
+        if (action === "paste") pasteClipboard(clickPoint);
         if (action === "split") splitSelection();
         if (action === "merge") mergeSelection();
-        if (action === "cut") cutSelection();
-        if (action === "copy") copySelection();
-        if (action === "paste") {
-          if (cutNodes) pasteCut(toCanvasPoint(event));
-          else pasteCopied(toCanvasPoint(event));
+        if (action === "new-node") placeAtCanvasPoint("node", clickPoint);
+        if (action === "new-branch") placeAtCanvasPoint("branch", clickPoint);
+        if (action === "snap-all") {
+          saveAction();
+          resetFreeOverrides(state);
+          syncRender();
         }
         menu.remove();
       };
     });
   });
 
-  window.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
-      event.preventDefault();
-      if (event.shiftKey) redo();
-      else undo();
-    }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
-      event.preventDefault();
-      redo();
-    }
-    if ((event.key === "Delete" || event.key === "Backspace") &&
-        !(event.target as Element)?.matches("input, textarea")) deleteSelection();
+  window.addEventListener("gittrail:undo", undo);
+  window.addEventListener("gittrail:redo", redo);
+  window.addEventListener("gittrail:load", openLoadHistoryDialog);
+
+  window.addEventListener("gittrail:auto-connect", (event) => {
+    const customEvent = event as CustomEvent<{ enabled?: boolean }>;
+    autoConnectNewBranch = customEvent.detail?.enabled !== false;
   });
 
-  window.addEventListener("pointerdown", (event) => {
-    const target = event.target as Element;
-    if (!target?.closest(".context-menu")) {
-      document.querySelectorAll(".context-menu").forEach((menu) => menu.remove());
+  window.addEventListener("gittrail:depth-scaling", (event) => {
+    const customEvent = event as CustomEvent<{ enabled?: boolean }>;
+    depthScaling = Boolean(customEvent.detail?.enabled);
+    syncRender();
+  });
+
+  window.addEventListener("gittrail:layout", (event) => {
+    const customEvent = event as CustomEvent<{ layout?: LayoutMode }>;
+    const requested = customEvent.detail?.layout ?? "unique";
+    if (requested === layoutMode) return;
+    layoutMode = requested;
+    if (layoutMode === "unique") {
+      saveAction();
+      compactCommitSteps(state);
     }
-    if (!target?.closest(".canvas-node") &&
-        !target?.closest(".editor-popover") &&
-        !target?.closest(".layout-menu")) {
-      lastSelectedId = null;
-      grid.querySelectorAll(".canvas-node").forEach((node) => {
-        node.classList.remove("active-detail");
-      });
-      document.querySelectorAll(".editor-popover").forEach((editor) => editor.remove());
-    }
+    syncRender();
+  });
+
+  window.addEventListener("gittrail:orientation", (event) => {
+    const customEvent = event as CustomEvent<{ orientation?: LayoutOrientation }>;
+    const nextOrientation: LayoutOrientation =
+      customEvent.detail?.orientation === "top-down" ? "top-down" : "left-right";
+    if (nextOrientation === orientation) return;
+    orientation = nextOrientation;
+    hideLanePreview();
+    syncRender();
+    centerViewport(false);
   });
 
   window.addEventListener("gittrail:export", () => {
-    const exportedNodes = [...nodes.entries()].map(([id, node]) => ({ id, ...node }));
-    const exportedEdges = [...edgePairs].map((pair) => {
-      const [source, target] = pair.split("->");
-      return { source, target };
-    });
-    const blob = new Blob([JSON.stringify({ lanes: [...lanes], branches: [...branches], nodes: exportedNodes, edges: exportedEdges }, null, 2)], { type: "application/json" });
+    const exportedNodes = state.nodeHashes
+      .map((hash) => state.nodesByHash[hash])
+      .filter((n): n is CommitNode => Boolean(n));
+    const exportedBranches = state.branchOrder
+      .map((id) => state.branches[id])
+      .filter((b): b is NonNullable<typeof b> => Boolean(b));
+    const exportedEdges = collectRenderEdges(state).map(({ source, target, type }) => ({
+      source,
+      target,
+      type,
+    }));
+
+    const blob = new Blob(
+      [
+        JSON.stringify(
+          {
+            lanes: state.lanes.map((lane) => lane.map((b) => b.id)),
+            branches: exportedBranches,
+            nodes: exportedNodes,
+            edges: exportedEdges,
+          },
+          null,
+          2,
+        ),
+      ],
+      { type: "application/json" },
+    );
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = "gittrail-graph.json";
@@ -1127,15 +1926,66 @@ export function createCanvas(container) {
     URL.revokeObjectURL(link.href);
   });
 
-  createNode(commitLeft, laneIndexToY(0), { laneIndex: 0, commitIndex: 0, branch: "main" });
-  createNode(commitLeft + commitSpacing, laneIndexToY(0), { laneIndex: 0, commitIndex: 1, branch: "main" });
-  branches.set("feature-ui", { name: "feature/ui", description: "Interface work", isOngoing: false });
-  createNode(commitLeft + commitSpacing * 2, laneIndexToY(1), { laneIndex: 1, commitIndex: 2, branch: "feature-ui" });
-  createNode(commitLeft + commitSpacing * 3, laneIndexToY(1), { laneIndex: 1, commitIndex: 3, branch: "feature-ui" });
-  createNode(commitLeft + commitSpacing * 4, laneIndexToY(0), { laneIndex: 0, commitIndex: 4, branch: "main" });
-  edgePairs.add("node-2->node-3");
-  undoStack.length = 0;
-  formatPositions();
+  window.addEventListener("keydown", (event) => {
+    const target = event.target as Element | null;
+    const isTyping = Boolean(target?.matches("input, textarea, select"));
 
-  return { setTool, undo, redo };
+    if (event.key === "Escape") {
+      document.querySelectorAll(".context-menu, .editor-popover, .layout-menu").forEach((el) => el.remove());
+      connectSourceId = null;
+      hideLanePreview();
+      updateStatusText();
+      return;
+    }
+
+    if (isTyping) return;
+
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      if (event.shiftKey) redo();
+      else undo();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
+      event.preventDefault();
+      redo();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c") {
+      event.preventDefault();
+      copySelection(false);
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "x") {
+      event.preventDefault();
+      copySelection(true);
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
+      event.preventDefault();
+      pasteClipboard();
+    } else if (event.key === "Delete" || event.key === "Backspace") {
+      event.preventDefault();
+      deleteSelection();
+    }
+  });
+
+  window.addEventListener("pointerdown", (event) => {
+    const target = event.target as Element | null;
+    if (!target?.closest(".context-menu")) {
+      document.querySelectorAll(".context-menu").forEach((menu) => menu.remove());
+    }
+    if (
+      !target?.closest(".canvas-node") &&
+      !target?.closest(".editor-popover") &&
+      !target?.closest(".layout-menu") &&
+      !target?.closest(".branch-label")
+    ) {
+      lastSelectedId = null;
+      updateSelectionClasses();
+      document.querySelectorAll(".editor-popover").forEach((editor) => editor.remove());
+    }
+  });
+
+  syncRender(true);
+  requestAnimationFrame(() => centerViewport(true));
+
+  return {
+    setTool,
+    undo,
+    redo,
+    getState: () => state,
+  };
 }

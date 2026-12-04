@@ -6,17 +6,12 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "rootDir": "src/web/scripts",
     "outDir": "src/web/dist/scripts",
-    "strict": false,
-    "strictNullChecks": false,
-    "noImplicitAny": false,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
     "skipLibCheck": true
   },
-  "files": [
-    "src/web/scripts/app.ts",
-    "src/web/scripts/components/Canvas.ts",
-    "src/web/scripts/components/Topbar.ts",
-    "src/web/scripts/components/Toolbar.ts",
-    "src/web/scripts/layout/LayoutEngine.ts",
-    "src/web/scripts/graph/GraphActions.ts"
+  "include": [
+    "src/web/scripts/**/*.ts"
   ]
 }

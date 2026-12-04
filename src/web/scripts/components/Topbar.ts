@@ -1,4 +1,20 @@
-export function createTopbar(container) {
+import type { LayoutMode, LayoutOrientation } from "../layout/LayoutEngine.js";
+
+export interface TopbarController {
+  setOrientation: (orientation: LayoutOrientation) => void;
+  setLayoutMode: (layout: LayoutMode) => void;
+}
+
+export function createTopbar(container: HTMLElement | null): TopbarController {
+  if (!container) {
+    throw new Error("Topbar container element was not found.");
+  }
+
+  let currentOrientation: LayoutOrientation = "left-right";
+  let currentLayout: LayoutMode = "unique";
+  let autoConnectBranch = true;
+  let depthScaling = false;
+
   container.innerHTML = `
     <div class="brand">
       <div class="brand-mark">GT</div>
@@ -18,7 +34,11 @@ export function createTopbar(container) {
     </div>
   `;
 
-  const getById = (id) => container.querySelector(`#${id}`);
+  const getById = <T extends HTMLElement>(id: string): T => {
+    const el = container.querySelector<T>(`#${id}`);
+    if (!el) throw new Error(`Missing topbar element #${id}`);
+    return el;
+  };
 
   getById("theme-toggle").addEventListener("click", () => {
     const root = document.documentElement;
@@ -34,50 +54,119 @@ export function createTopbar(container) {
   getById("export-data").addEventListener("click", () => {
     window.dispatchEvent(new CustomEvent("gittrail:export"));
   });
+
   getById("layout-settings").addEventListener("click", (event) => {
-    document.querySelectorAll(".layout-menu").forEach((menu) => menu.remove());
+    event.stopPropagation();
+    const existing = document.querySelector(".layout-menu");
+    if (existing) {
+      existing.remove();
+      return;
+    }
+
     const menu = document.createElement("div");
     menu.className = "layout-menu";
     menu.innerHTML = `
       <label class="orientation-toggle">
-        <span id="orientation-label">Top-Down</span>
-        <input id="orientation-toggle" type="checkbox" checked>
+        <span>Auto-Connect Branch</span>
+        <input id="auto-connect-toggle" type="checkbox" ${autoConnectBranch ? "checked" : ""}>
       </label>
-      <button type="button" class="spacing-heading" aria-expanded="false">
+      <button type="button" class="submenu-heading design-heading" aria-expanded="false">
+        Design <span aria-hidden="true">‹</span>
+      </button>
+      <div class="layout-submenu design-submenu">
+        <label class="orientation-toggle">
+          <span id="orientation-label">${currentOrientation === "top-down" ? "Top-Down" : "Left-Right"}</span>
+          <input id="orientation-toggle" type="checkbox" ${currentOrientation === "top-down" ? "checked" : ""}>
+        </label>
+        <label class="orientation-toggle">
+          <span>Branch Layer Sizing</span>
+          <input id="depth-scaling-toggle" type="checkbox" ${depthScaling ? "checked" : ""}>
+        </label>
+      </div>
+      <button type="button" class="submenu-heading spacing-heading" aria-expanded="false">
         Spacing <span aria-hidden="true">‹</span>
       </button>
-      <div class="spacing-submenu">
+      <div class="layout-submenu spacing-submenu">
         <button type="button" data-layout="standard">Standard Columns</button>
         <button type="button" data-layout="staggered">Stagger Commits</button>
         <button type="button" data-layout="unique">Unique Step</button>
       </div>
     `;
-    const rect = event.currentTarget.getBoundingClientRect();
+
+    const buttonRect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     menu.style.right = "52px";
-    menu.style.top = `${rect.bottom + 8}px`;
+    menu.style.top = `${buttonRect.bottom + 8}px`;
     document.body.appendChild(menu);
-    const orientationToggle = menu.querySelector<HTMLInputElement>("#orientation-toggle");
-    const orientationLabel = menu.querySelector<HTMLElement>("#orientation-label");
-    orientationToggle.addEventListener("change", () => {
-      orientationLabel.textContent = orientationToggle.checked ? "Top-Down" : "Left-Right";
-      window.dispatchEvent(new CustomEvent("gittrail:orientation", {
-        detail: { orientation: orientationToggle.checked ? "top-down" : "left-right" },
+
+    const autoConnectToggle = menu.querySelector<HTMLInputElement>("#auto-connect-toggle");
+    autoConnectToggle?.addEventListener("change", () => {
+      autoConnectBranch = autoConnectToggle.checked;
+      window.dispatchEvent(new CustomEvent("gittrail:auto-connect", {
+        detail: { enabled: autoConnectBranch },
       }));
     });
-    const spacingHeading = menu.querySelector(".spacing-heading");
-    const spacingSubmenu = menu.querySelector(".spacing-submenu");
-    spacingHeading.addEventListener("click", () => {
-      const open = spacingSubmenu.classList.toggle("open");
-      spacingHeading.setAttribute("aria-expanded", String(open));
+
+    const orientationToggle = menu.querySelector<HTMLInputElement>("#orientation-toggle");
+    const orientationLabel = menu.querySelector<HTMLElement>("#orientation-label");
+    orientationToggle?.addEventListener("change", () => {
+      currentOrientation = orientationToggle.checked ? "top-down" : "left-right";
+      if (orientationLabel) {
+        orientationLabel.textContent = currentOrientation === "top-down" ? "Top-Down" : "Left-Right";
+      }
+      window.dispatchEvent(new CustomEvent("gittrail:orientation", {
+        detail: { orientation: currentOrientation },
+      }));
     });
-    menu.querySelectorAll<HTMLElement>("[data-layout]").forEach((button) => {
+
+    const depthScalingToggle = menu.querySelector<HTMLInputElement>("#depth-scaling-toggle");
+    depthScalingToggle?.addEventListener("change", () => {
+      depthScaling = depthScalingToggle.checked;
+      window.dispatchEvent(new CustomEvent("gittrail:depth-scaling", {
+        detail: { enabled: depthScaling },
+      }));
+    });
+
+    const designHeading = menu.querySelector<HTMLButtonElement>(".design-heading");
+    const designSubmenu = menu.querySelector<HTMLElement>(".design-submenu");
+    const spacingHeading = menu.querySelector<HTMLButtonElement>(".spacing-heading");
+    const spacingSubmenu = menu.querySelector<HTMLElement>(".spacing-submenu");
+
+    designHeading?.addEventListener("click", () => {
+      const open = designSubmenu?.classList.toggle("open") ?? false;
+      designHeading.setAttribute("aria-expanded", String(open));
+      if (open) {
+        spacingSubmenu?.classList.remove("open");
+        spacingHeading?.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    spacingHeading?.addEventListener("click", () => {
+      const open = spacingSubmenu?.classList.toggle("open") ?? false;
+      spacingHeading.setAttribute("aria-expanded", String(open));
+      if (open) {
+        designSubmenu?.classList.remove("open");
+        designHeading?.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    menu.querySelectorAll<HTMLButtonElement>("[data-layout]").forEach((button) => {
+      button.classList.toggle("active", button.dataset.layout === currentLayout);
       button.addEventListener("click", () => {
+        const mode = (button.dataset.layout as LayoutMode | undefined) ?? "unique";
+        currentLayout = mode;
         window.dispatchEvent(new CustomEvent("gittrail:layout", {
-          detail: { layout: button.dataset.layout },
+          detail: { layout: mode },
         }));
         menu.remove();
       });
     });
+  });
+
+  window.addEventListener("pointerdown", (event) => {
+    const target = event.target as Element | null;
+    if (!target?.closest(".layout-menu") && !target?.closest("#layout-settings")) {
+      document.querySelectorAll(".layout-menu").forEach((menu) => menu.remove());
+    }
   });
 
   const savedTheme = localStorage.getItem("gittrail-theme");
@@ -85,5 +174,12 @@ export function createTopbar(container) {
     document.documentElement.dataset.theme = "dark";
   }
 
-  return {};
+  return {
+    setOrientation(orientation: LayoutOrientation): void {
+      currentOrientation = orientation;
+    },
+    setLayoutMode(layout: LayoutMode): void {
+      currentLayout = layout;
+    },
+  };
 }
